@@ -3,6 +3,7 @@ import {
   FileText,
   Film,
   Loader2,
+  Maximize2,
   Pause,
   Play,
   RotateCcw,
@@ -13,9 +14,10 @@ import {
 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { BACKDROP_IMAGE_URL, CAPTION_STYLES } from '../lib/chatConstants';
-import { downloadSkitScriptTxt, exportSkitWebm } from '../lib/reelExporter';
+import { downloadSkitScriptTxt, exportSkitWebm, type ExportedReelResult } from '../lib/reelExporter';
 import { getSfxOffsetMs, playSfxNow } from '../lib/sfxEngine';
 import type { CaptionStyle, SkitData, SkitScene } from '../types';
+import { useMediaLightbox } from './MediaLightbox';
 
 interface InlineReelPlayerProps {
   skit: SkitData;
@@ -43,8 +45,10 @@ export function InlineReelPlayer({ skit }: InlineReelPlayerProps) {
   const [exportPct, setExportPct] = useState(0);
   const [exportLabel, setExportLabel] = useState('');
   const [exportError, setExportError] = useState<string | null>(null);
+  const [exportedReel, setExportedReel] = useState<ExportedReelResult | null>(null);
   const [backdropFailed, setBackdropFailed] = useState(false);
 
+  const { openMedia, triggerDownload } = useMediaLightbox();
   const videoRef = useRef<HTMLVideoElement>(null);
   const audioRef = useRef<HTMLAudioElement>(null);
   const startRef = useRef<number>(0);
@@ -136,14 +140,16 @@ export function InlineReelPlayer({ skit }: InlineReelPlayerProps) {
     setExportPct(5);
     setExportLabel('Starting...');
     try {
-      await exportSkitWebm(skit, captionStyle, (pct, status) => {
+      const result = await exportSkitWebm(skit, captionStyle, (pct, status) => {
         setExportPct(pct);
         setExportLabel(status);
       });
+      setExportedReel(result);
+      await triggerDownload(result.blob, result.filename, result.mimeType);
     } catch (err) {
       setExportError(err instanceof Error ? err.message : 'Export failed.');
     } finally {
-      setTimeout(() => setExporting(false), 800);
+      setTimeout(() => setExporting(false), 600);
     }
   };
 
@@ -250,6 +256,29 @@ export function InlineReelPlayer({ skit }: InlineReelPlayerProps) {
           <div className="h-full w-full bg-gradient-to-b from-[#0E241E] to-[#080C12]" />
         )}
 
+        {activeScene?.media?.url && (
+          <button
+            type="button"
+            onClick={() => {
+              if (!activeScene.media?.url) return;
+              const ext = activeScene.media.kind === 'video' ? 'webm' : 'png';
+              openMedia({
+                kind: activeScene.media.kind === 'video' ? 'video' : 'image',
+                url: activeScene.media.url,
+                title: `Scene ${activeScene.sceneNumber}: ${activeScene.title}`,
+                filename: `trendpulse-scene-${activeScene.sceneNumber}.${ext}`,
+                mimeType: activeScene.media.mimeType,
+              });
+            }}
+            title="Expand scene media full-screen"
+            aria-label="Expand scene media"
+            className="absolute top-11 right-2.5 z-30 inline-flex items-center gap-1 rounded-md border border-white/20 bg-black/70 px-2 py-1 text-[10px] font-medium text-slate-100 hover:border-emerald-400/70 hover:text-emerald-300"
+          >
+            <Maximize2 className="h-2.5 w-2.5" />
+            Expand
+          </button>
+        )}
+
         <div className="pointer-events-none absolute inset-0 bg-gradient-to-b from-black/65 via-transparent to-black/85" />
 
         {activeScene && (
@@ -349,7 +378,9 @@ export function InlineReelPlayer({ skit }: InlineReelPlayerProps) {
         <div className="flex flex-wrap items-center gap-1.5">
           <button
             type="button"
-            onClick={() => downloadSkitScriptTxt(skit)}
+            onClick={() => {
+              void downloadSkitScriptTxt(skit);
+            }}
             className="inline-flex items-center gap-1.5 rounded-md border border-[#2A3B50] bg-[#131C27] px-2.5 py-1.5 text-xs font-medium text-slate-200 hover:border-emerald-500/60"
           >
             <FileText className="h-3.5 w-3.5" />
@@ -383,6 +414,55 @@ export function InlineReelPlayer({ skit }: InlineReelPlayerProps) {
       )}
       {exportError && (
         <p className="mt-2 text-xs text-red-300">{exportError}</p>
+      )}
+
+      {exportedReel && (
+        <div className="mt-3 rounded-xl border border-amber-500/35 bg-[#101720] p-3">
+          <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <p className="text-xs font-semibold text-amber-300">Exported Reel Ready</p>
+              <p className="truncate font-mono text-[10px] text-slate-400">{exportedReel.filename}</p>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() =>
+                  openMedia({
+                    kind: 'video',
+                    url: exportedReel.url,
+                    title: skit.title,
+                    filename: exportedReel.filename,
+                    mimeType: exportedReel.mimeType,
+                  })
+                }
+                className="inline-flex items-center gap-1 rounded-md border border-[#2A3B50] bg-[#0B1117] px-2.5 py-1.5 text-[11px] font-medium text-slate-200 hover:border-emerald-500/60 hover:text-emerald-300"
+              >
+                <Maximize2 className="h-3 w-3" />
+                Expand
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  void triggerDownload(
+                    exportedReel.blob,
+                    exportedReel.filename,
+                    exportedReel.mimeType
+                  )
+                }
+                className="inline-flex items-center gap-1 rounded-md bg-emerald-500 px-2.5 py-1.5 text-[11px] font-semibold text-slate-950 hover:bg-emerald-400"
+              >
+                <Download className="h-3 w-3" />
+                Download Video
+              </button>
+            </div>
+          </div>
+          <video
+            src={exportedReel.url}
+            controls
+            playsInline
+            className="mx-auto max-h-[320px] w-full rounded-lg bg-black object-contain"
+          />
+        </div>
       )}
     </div>
   );

@@ -25,6 +25,7 @@ const audioAi = new GoogleGenAI({
 });
 
 const MODEL_TIMEOUT_MS = 8000;
+const SEARCH_TIMEOUT_MS = 16000;
 
 // Highest-quota free-tier Flash chain with automatic fallback on 429/503
 const TEXT_MODEL_CHAIN = [
@@ -32,14 +33,14 @@ const TEXT_MODEL_CHAIN = [
   'gemini-helium',
 ];
 
-// Fast chain for offline trend fallback & concept cards (no long chaining)
+// Fast chain for RSS live-trend synthesis, offline fallback & concept cards
 const FAST_TREND_CHAIN = [
   'gemini-3.5-flash-lite',
   'gemini-helium',
 ];
 
-// Single Search-grounded model tried ONCE for /trend before immediate Offline Trend Mode fallback
-const TREND_SEARCH_MODEL = 'gemini-3.5-flash-lite';
+// Single Search-grounded model tried ONCE for /trend before RSS backup -> Offline Trend Mode
+const TREND_SEARCH_MODEL = 'gemini-2.5-flash-lite';
 
 // Free-tier TTS chain with default single-speaker model first
 const TTS_MODEL_CHAIN = [
@@ -272,6 +273,144 @@ function extractGroundedSources(interaction: { steps?: Array<Record<string, unkn
     }
   }
   return sources.slice(0, 8);
+}
+
+function decodeXmlEntities(input: string): string {
+  return input
+    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => {
+      const cp = parseInt(hex, 16);
+      return Number.isFinite(cp) ? String.fromCodePoint(cp) : '';
+    })
+    .replace(/&#(\d+);/g, (_, dec) => {
+      const cp = parseInt(dec, 10);
+      return Number.isFinite(cp) ? String.fromCodePoint(cp) : '';
+    })
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;|&#39;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&amp;/g, '&')
+    .trim();
+}
+
+function summarizeFallbackReason(err: unknown): string {
+  if (!err) return 'Unknown error';
+  const raw = err as { status?: number; code?: number; message?: string };
+  const status =
+    typeof raw?.status === 'number'
+      ? raw.status
+      : typeof raw?.code === 'number'
+      ? raw.code
+      : 0;
+  const msg = String(raw?.message || err).replace(/\s+/g, ' ').trim();
+  if (isTimeoutOrAbortError(err)) return `Timed out after ${Math.round(SEARCH_TIMEOUT_MS / 1000)}s`;
+  if (isRateLimitError(err)) return '429 rate limit / quota exceeded on Gemini Search';
+  if (isModelUnavailableError(err)) return `404 model unavailable (${TREND_SEARCH_MODEL})`;
+  if (status === 503) return '503 Gemini Search temporarily unavailable';
+  if (status) return `HTTP ${status}: ${msg.slice(0, 120)}`;
+  return msg.slice(0, 140) || 'Gemini Search failed';
+}
+
+function buildRssSearchQuery(rawQuery: string, niche: string): string {
+  const cleaned = rawQuery
+    .replace(/^\/trend\b/i, '')
+    .replace(/\b(what(?:'s| is) (?:buzzing|trending)(?: right now)?(?: in)?|top trending|latest|right now)\b/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const nicheHint =
+    niche && niche !== 'All Trends' && !cleaned.toLowerCase().includes(niche.toLowerCase())
+      ? niche
+      : '';
+  const combined = [cleaned, nicheHint].filter(Boolean).join(' ').trim();
+  if (combined) return combined.slice(0, 120);
+  if (niche && niche !== 'All Trends') return `${niche} trending news`;
+  return 'breaking viral news entertainment sports tech';
+}
+
+async function fetchGoogleNewsRss(
+  query: string,
+  niche: string,
+  parentSignal?: AbortSignal
+): Promise<{
+  headlines: Array<{ title: string; source: string; pubDate: string; url: string }>;
+  sources: Array<{ url: string; title: string; domain: string }>;
+}> {
+  const searchTerm = buildRssSearchQuery(query, niche);
+  const rssUrl = `https://news.google.com/rss/search?q=${encodeURIComponent(searchTerm)}&hl=en-US&gl=US&ceid=US:en`;
+
+  const controller = new AbortController();
+  const onParentAbort = () => controller.abort();
+  parentSignal?.addEventListener('abort', onParentAbort, { once: true });
+  const timer = setTimeout(() => controller.abort(), 7000);
+
+  try {
+    const resp = await fetch(rssUrl, {
+      signal: controller.signal,
+      headers: {
+        'User-Agent': 'TrendPulseChat/1.0 (+https://news.google.com)',
+        Accept: 'application/rss+xml, application/xml, text/xml;q=0.9',
+      },
+    });
+    if (!resp.ok) {
+      throw new Error(`Google News RSS HTTP ${resp.status}`);
+    }
+    const xml = await resp.text();
+
+    const itemRegex = /<item\b[^>]*>([\s\S]*?)<\/item>/gi;
+    const seen = new Set<string>();
+    const headlines: Array<{ title: string; source: string; pubDate: string; url: string }> = [];
+    const sources: Array<{ url: string; title: string; domain: string }> = [];
+
+    let match: RegExpExecArray | null;
+    while ((match = itemRegex.exec(xml)) !== null && headlines.length < 6) {
+      const block = match[1];
+      const titleMatch = block.match(/<title>([\s\S]*?)<\/title>/i);
+      const linkMatch = block.match(/<link>([\s\S]*?)<\/link>/i);
+      const pubDateMatch = block.match(/<pubDate>([\s\S]*?)<\/pubDate>/i);
+      const sourceMatch = block.match(/<source(?:\s+url="([^"]*)")?>([\s\S]*?)<\/source>/i);
+
+      const rawUrl = linkMatch ? decodeXmlEntities(linkMatch[1]) : '';
+      if (!/^https?:\/\//i.test(rawUrl) || seen.has(rawUrl)) continue;
+      seen.add(rawUrl);
+
+      let title = titleMatch ? decodeXmlEntities(titleMatch[1]) : '';
+      const sourceName = sourceMatch ? decodeXmlEntities(sourceMatch[2]) : '';
+      const sourceUrl = sourceMatch?.[1] ? decodeXmlEntities(sourceMatch[1]) : '';
+      if (sourceName && title.endsWith(` - ${sourceName}`)) {
+        title = title.slice(0, -(sourceName.length + 3)).trim();
+      }
+      if (!title) continue;
+
+      let domain = sourceName || 'news.google.com';
+      try {
+        domain = new URL(/^https?:\/\//i.test(sourceUrl) ? sourceUrl : rawUrl).hostname.replace(
+          /^www\./,
+          ''
+        );
+      } catch {
+        // keep default
+      }
+
+      const pubDate = pubDateMatch ? decodeXmlEntities(pubDateMatch[1]) : '';
+      headlines.push({
+        title,
+        source: sourceName || domain,
+        pubDate,
+        url: rawUrl,
+      });
+      sources.push({
+        url: rawUrl,
+        title: sourceName ? `${sourceName}: ${title}`.slice(0, 80) : title.slice(0, 80),
+        domain,
+      });
+    }
+
+    return { headlines, sources };
+  } finally {
+    clearTimeout(timer);
+    parentSignal?.removeEventListener('abort', onParentAbort);
+  }
 }
 
 function isSceneOrPromptDescription(trimmed: string): boolean {
@@ -614,15 +753,22 @@ app.post('/api/chat', async (req: Request, res: Response) => {
           .join('\n')
       : '';
 
-    // ─── MODE 1: FAST /trend SEARCH (Single 8s Search attempt -> instant Offline fallback) ───
+    // ─── MODE 1: /trend LIVE SEARCH (16s Gemini Search -> Google News RSS backup -> Offline Trend Mode) ───
     if (mode === 'trend') {
       let summaryText = '';
       let sources: Array<{ url: string; title: string; domain: string }> = [];
       let offlineTrendMode = Boolean(forceOffline);
+      let searchProvider: 'google_search' | 'google_news_rss' | 'offline' = offlineTrendMode
+        ? 'offline'
+        : 'google_search';
+      let fallbackReason: string | undefined = forceOffline
+        ? 'User switched to Offline Trend Mode'
+        : undefined;
+      let needsRssBackup = false;
 
       if (!offlineTrendMode) {
         try {
-          // Try Google Search grounding ONCE on gemini-2.5-flash-lite with an 8s timeout (no retries/chaining)
+          // Try Google Search grounding ONCE on TREND_SEARCH_MODEL with a 16s timeout
           const searchInteraction = await withAbortTimeout(
             (requestOptions) =>
               ai.interactions.create(
@@ -640,7 +786,7 @@ app.post('/api/chat', async (req: Request, res: Response) => {
                 },
                 requestOptions
               ),
-            MODEL_TIMEOUT_MS,
+            SEARCH_TIMEOUT_MS,
             reqAbort.signal
           );
 
@@ -649,21 +795,91 @@ app.post('/api/chat', async (req: Request, res: Response) => {
           sources = extractGroundedSources(
             searchInteraction as unknown as { steps?: Array<Record<string, unknown>> }
           );
+          searchProvider = 'google_search';
         } catch (searchErr) {
           if (reqAbort.signal.aborted) {
             return;
           }
-          // Immediate Offline Trend Mode fallback on timeout, 429, 503, 500, or 404 (zero retries)
+          console.error('[Trend Search Fallback]', searchErr);
+          fallbackReason = summarizeFallbackReason(searchErr);
+
           if (
             isTimeoutOrAbortError(searchErr) ||
             isRateLimitError(searchErr) ||
             isModelUnavailableError(searchErr) ||
             isTransientServerError(searchErr)
           ) {
-            offlineTrendMode = true;
+            needsRssBackup = true;
           } else {
             throw searchErr;
           }
+        }
+      }
+
+      // Backup: Fetch real current headlines & links from free Google News RSS before going offline
+      if (needsRssBackup && !offlineTrendMode) {
+        try {
+          const rss = await fetchGoogleNewsRss(query, niche, reqAbort.signal);
+          if (reqAbort.signal.aborted) return;
+
+          if (rss.headlines.length > 0) {
+            const headlineLines = rss.headlines
+              .map(
+                (h, idx) =>
+                  `${idx + 1}. "${h.title}" — ${h.source}${h.pubDate ? ` (${h.pubDate})` : ''} [Link: ${h.url}]`
+              )
+              .join('\n');
+
+            try {
+              const rssSummaryInteraction = await callWithBackoffAndFallback(
+                FAST_TREND_CHAIN,
+                (model, requestOptions) =>
+                  ai.interactions.create(
+                    {
+                      model,
+                      system_instruction: [
+                        'You are TrendPulse Chat, a sharp, upbeat live-culture and viral content assistant.',
+                        'Summarize the provided real, current Google News RSS headlines into a punchy live trend briefing.',
+                        'Keep exact names, spelling, clubs, artists, movies, and tech brands accurate.',
+                        'Format clearly in concise markdown-style bullet points (no raw HTML) covering 3–5 standout stories, why each is buzzing, and any standout Nigerian/global angle when relevant. Do not invent facts outside the headlines.',
+                      ].join('\n'),
+                      input: `Niche focus: ${niche}\nUser request: ${query}\n\nLive Google News RSS headlines:\n${headlineLines}`,
+                      store: false,
+                    },
+                    requestOptions
+                  ),
+                [],
+                MODEL_TIMEOUT_MS,
+                reqAbort.signal
+              );
+              summaryText =
+                rssSummaryInteraction.output_text?.trim() ||
+                rss.headlines
+                  .slice(0, 4)
+                  .map((h) => `- **${h.title}** (${h.source})`)
+                  .join('\n');
+            } catch {
+              summaryText = [
+                'Here are the latest live headlines from Google News:',
+                ...rss.headlines.slice(0, 5).map((h) => `- **${h.title}** (${h.source})`),
+              ].join('\n');
+            }
+
+            sources = rss.sources;
+            offlineTrendMode = false;
+            searchProvider = 'google_news_rss';
+            fallbackReason = `${fallbackReason} — served live Google News RSS headlines`;
+          } else {
+            offlineTrendMode = true;
+            searchProvider = 'offline';
+            fallbackReason = `${fallbackReason}; Google News RSS returned 0 headlines`;
+          }
+        } catch (rssErr) {
+          if (reqAbort.signal.aborted) return;
+          console.error('[Trend RSS Fallback]', rssErr);
+          offlineTrendMode = true;
+          searchProvider = 'offline';
+          fallbackReason = `${fallbackReason}; RSS backup failed`;
         }
       }
 
@@ -692,6 +908,7 @@ app.post('/api/chat', async (req: Request, res: Response) => {
           offlineInteraction.output_text?.trim() ||
           'Live search timed out or hit a free-tier limit, so here are fresh viral ideas you can shoot right now.';
         sources = [];
+        searchProvider = 'offline';
       }
 
       if (reqAbort.signal.aborted) {
@@ -789,6 +1006,8 @@ app.post('/api/chat', async (req: Request, res: Response) => {
         sources,
         concepts,
         offlineTrendMode,
+        searchProvider,
+        ...(fallbackReason ? { fallbackReason } : {}),
         aspectRatio: safeRatio,
       });
       return;

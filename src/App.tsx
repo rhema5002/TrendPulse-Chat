@@ -3,21 +3,26 @@ import {
   Film,
   ImagePlus,
   Loader2,
+  Mic,
   PanelLeft,
   Plus,
   Send,
+  Square,
   TrendingUp,
+  Volume2,
   WifiOff,
   X,
 } from 'lucide-react';
 import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
 import { ChatMessageBubble } from './components/ChatMessageBubble';
 import { ChatSidebar } from './components/ChatSidebar';
+import { MediaLightboxProvider } from './components/MediaLightbox';
 import { OfflineBanner, PWAInstallButton } from './components/PWAInstallButton';
 import {
   RawCodeStudioModal,
   type RawCodeAttachPayload,
 } from './components/RawCodeStudioModal';
+import { useSpeechRecognition, useSpeechSynthesis } from './lib/browserSpeech';
 import {
   ASPECT_RATIO_OPTIONS,
   NICHE_OPTIONS,
@@ -44,6 +49,7 @@ import type {
 } from './types';
 
 const THREADS_STORAGE_KEY = 'trendpulse_chat_threads_v1';
+const AUTO_READ_STORAGE_KEY = 'trendpulse_auto_read_v1';
 const TREND_CACHE_TTL_MS = 5000;
 
 interface ChatApiResponse {
@@ -52,6 +58,8 @@ interface ChatApiResponse {
   text?: string;
   sources?: ChatMessage['sources'];
   offlineTrendMode?: boolean;
+  searchProvider?: ChatMessage['searchProvider'];
+  fallbackReason?: string;
   concepts?: ChatMessage['concepts'];
   promptCard?: PromptCardData;
   skit?: SkitData;
@@ -88,6 +96,8 @@ function slimThreadsForStorage(threads: ChatThread[]): ChatThread[] {
       niche: m.niche,
       sources: m.sources,
       offlineTrendMode: m.offlineTrendMode,
+      searchProvider: m.searchProvider,
+      fallbackReason: m.fallbackReason,
       concepts: m.concepts,
       error: m.error,
       attachments: m.attachments?.map((a) => ({
@@ -137,6 +147,7 @@ export default function App() {
   const [attachMenuOpen, setAttachMenuOpen] = useState(false);
   const [attachBusy, setAttachBusy] = useState(false);
   const [attachError, setAttachError] = useState<string | null>(null);
+  const [autoRead, setAutoRead] = useState(false);
 
   const [rawCodeModal, setRawCodeModal] = useState<{
     isOpen: boolean;
@@ -154,14 +165,26 @@ export default function App() {
 
   const scrollEndRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const attachMenuRef = useRef<HTMLDivElement>(null);
   const imageInputRef = useRef<HTMLInputElement>(null);
   const videoInputRef = useRef<HTMLInputElement>(null);
   const objectUrlsRef = useRef<string[]>([]);
   const inFlightAbortRef = useRef<AbortController | null>(null);
+  const inFlightThreadIdRef = useRef<string | null>(null);
   const hasHydratedRef = useRef(false);
+  const autoReadRef = useRef(false);
+  autoReadRef.current = autoRead;
+
+  const speechSynth = useSpeechSynthesis();
+  const speechRec = useSpeechRecognition({
+    onFinalText: (chunk) => {
+      setInput((prev) => (prev ? `${prev.trimEnd()} ${chunk}` : chunk));
+    },
+  });
   const activeTrendRequestRef = useRef<{
     text: string;
     niche: string;
+    aspectRatio: AspectRatio;
     threadId: string;
   } | null>(null);
   const trendCacheRef = useRef<
@@ -174,6 +197,8 @@ export default function App() {
       setSidebarOpen(false);
     }
     try {
+      const savedAutoRead = localStorage.getItem(AUTO_READ_STORAGE_KEY);
+      if (savedAutoRead === 'true') setAutoRead(true);
       const raw = localStorage.getItem(THREADS_STORAGE_KEY);
       if (raw) {
         const parsed = JSON.parse(raw) as ChatThread[];
@@ -216,6 +241,25 @@ export default function App() {
     }
   }, [threads]);
 
+  // Close composer '+' menu on outside click or Escape
+  useEffect(() => {
+    if (!attachMenuOpen) return;
+    const handlePointerDown = (e: MouseEvent) => {
+      if (attachMenuRef.current && !attachMenuRef.current.contains(e.target as Node)) {
+        setAttachMenuOpen(false);
+      }
+    };
+    const handleEsc = (e: globalThis.KeyboardEvent) => {
+      if (e.key === 'Escape') setAttachMenuOpen(false);
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('keydown', handleEsc);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('keydown', handleEsc);
+    };
+  }, [attachMenuOpen]);
+
   const activeThread = threads.find((t) => t.id === activeThreadId) ?? null;
   const messages = activeThread?.messages ?? [];
 
@@ -242,6 +286,8 @@ export default function App() {
   };
 
   const handleNewChat = () => {
+    speechSynth.stop();
+    speechRec.stop();
     setActiveThreadId(null);
     setInput('');
     if (window.innerWidth < 1024) setSidebarOpen(false);
@@ -249,6 +295,9 @@ export default function App() {
   };
 
   const handleDeleteThread = (threadId: string) => {
+    if (activeThreadId === threadId) {
+      speechSynth.stop();
+    }
     setThreads((prev) => {
       const next = prev.filter((t) => t.id !== threadId);
       if (activeThreadId === threadId) {
@@ -480,7 +529,12 @@ export default function App() {
     }
   };
 
-  const appendAssistantMessage = (threadId: string, data: ChatApiResponse, chosenNiche: string) => {
+  const appendAssistantMessage = (
+    threadId: string,
+    data: ChatApiResponse,
+    chosenNiche: string,
+    chosenAspectRatio: AspectRatio = aspectRatio
+  ) => {
     const msgId = `msg-a-${Date.now()}`;
     const assistantMsg: ChatMessage = {
       id: msgId,
@@ -488,10 +542,12 @@ export default function App() {
       text: data.text || '',
       createdAt: new Date().toISOString(),
       mode: data.mode || 'chat',
-      aspectRatio: data.aspectRatio || aspectRatio,
+      aspectRatio: data.aspectRatio || chosenAspectRatio,
       niche: chosenNiche,
       sources: data.sources,
       offlineTrendMode: data.offlineTrendMode,
+      searchProvider: data.searchProvider,
+      fallbackReason: data.fallbackReason,
       concepts: data.concepts,
       promptCard: data.promptCard,
       skit: data.skit,
@@ -508,6 +564,14 @@ export default function App() {
     // Automatically render via Code Canvas Fallback when a Scene Media Card has no AI image
     if (data.promptCard && !data.promptCard.media?.url) {
       void handleRenderCodeFallback(threadId, msgId, data.promptCard);
+    }
+
+    // Automatically read reply aloud if user opted into Auto-Read
+    if (autoReadRef.current) {
+      const readable = data.text || data.promptCard?.dialogue || data.promptCard?.displayCaption || '';
+      if (readable.trim()) {
+        speechSynth.speak(msgId, readable);
+      }
     }
   };
 
@@ -541,6 +605,125 @@ export default function App() {
     setPendingAttachments((prev) => prev.filter((a) => a.id !== id));
   };
 
+  const runChatRequest = async ({
+    threadId,
+    textToSend,
+    chosenNiche,
+    chosenAspectRatio,
+    attachmentsToSend,
+    willSearchWeb,
+    forceOffline = false,
+    existingHistory,
+    bypassCache = false,
+  }: {
+    threadId: string;
+    textToSend: string;
+    chosenNiche: string;
+    chosenAspectRatio: AspectRatio;
+    attachmentsToSend: ChatAttachment[];
+    willSearchWeb: boolean;
+    forceOffline?: boolean;
+    existingHistory: Array<{ role: string; text: string }>;
+    bypassCache?: boolean;
+  }) => {
+    const hasAttachments = attachmentsToSend.length > 0;
+    const normalizedQuery = textToSend.toLowerCase().replace(/\s+/g, ' ').trim();
+    const cacheKey = `${chosenNiche}::${chosenAspectRatio}::${normalizedQuery}`;
+
+    // 5-second client-side cache for identical text-only /trend queries (skipped on Redo / Edit)
+    if (willSearchWeb && !forceOffline && !hasAttachments && !bypassCache) {
+      const cached = trendCacheRef.current.get(cacheKey);
+      if (cached && Date.now() - cached.timestamp < TREND_CACHE_TTL_MS) {
+        appendAssistantMessage(threadId, cached.data, chosenNiche, chosenAspectRatio);
+        return;
+      }
+    }
+
+    const controller = new AbortController();
+    inFlightAbortRef.current = controller;
+    inFlightThreadIdRef.current = threadId;
+    activeTrendRequestRef.current =
+      willSearchWeb && !forceOffline
+        ? { text: textToSend, niche: chosenNiche, aspectRatio: chosenAspectRatio, threadId }
+        : null;
+
+    setIsSearchingWeb(willSearchWeb);
+    setIsForceOffline(forceOffline);
+    setIsSending(true);
+
+    try {
+      const res = await fetch('/api/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
+        body: JSON.stringify({
+          message: textToSend,
+          niche: chosenNiche,
+          aspectRatio: chosenAspectRatio,
+          enableSearch: willSearchWeb,
+          forceOffline,
+          history: existingHistory,
+          attachments: attachmentsToSend.map((a) => ({
+            kind: a.kind,
+            name: a.name,
+            mimeType: a.mimeType,
+            dataBase64: a.dataBase64,
+            keyframeImages: a.keyframeImages,
+            note: a.note,
+          })),
+        }),
+      });
+
+      const data = (await res.json()) as ChatApiResponse;
+
+      if (!res.ok) {
+        throw new Error(data.error || `Request failed (HTTP ${res.status}).`);
+      }
+
+      if (controller.signal.aborted) return;
+
+      if (willSearchWeb && !forceOffline) {
+        trendCacheRef.current.set(cacheKey, { timestamp: Date.now(), data });
+      }
+
+      appendAssistantMessage(threadId, data, chosenNiche, chosenAspectRatio);
+    } catch (err) {
+      // Ignore user-initiated aborts (Cancel or Use Offline Ideas)
+      if (
+        controller.signal.aborted ||
+        (err instanceof DOMException && err.name === 'AbortError')
+      ) {
+        return;
+      }
+      const errorMsg: ChatMessage = {
+        id: `msg-e-${Date.now()}`,
+        role: 'assistant',
+        text: '',
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Network error occurred mid-request. Tap Retry / Redo to try again.',
+        createdAt: new Date().toISOString(),
+      };
+      setThreads((prev) =>
+        prev.map((t) =>
+          t.id === threadId
+            ? { ...t, updatedAt: new Date().toISOString(), messages: [...t.messages, errorMsg] }
+            : t
+        )
+      );
+    } finally {
+      if (inFlightAbortRef.current === controller) {
+        inFlightAbortRef.current = null;
+        inFlightThreadIdRef.current = null;
+        activeTrendRequestRef.current = null;
+        setIsSending(false);
+        setIsSearchingWeb(false);
+        setIsForceOffline(false);
+      }
+    }
+  };
+
   const sendMessage = async (
     overrideText?: string,
     overrideNiche?: string,
@@ -556,7 +739,11 @@ export default function App() {
     if (!textToSend && !hasAttachments) return;
     if (isSending && !reuseThreadId) return;
 
+    speechRec.stop();
+    speechSynth.stop();
+
     const chosenNiche = overrideNiche ?? niche;
+    const chosenAspectRatio = aspectRatio;
     const willSearchWeb =
       !hasAttachments && (enableSearch || textToSend.toLowerCase().startsWith('/trend'));
     const nowIso = new Date().toISOString();
@@ -570,7 +757,8 @@ export default function App() {
         role: 'user',
         text: textToSend,
         createdAt: nowIso,
-        aspectRatio,
+        mode: willSearchWeb ? 'trend' : undefined,
+        aspectRatio: chosenAspectRatio,
         niche: chosenNiche,
         attachments: hasAttachments ? attachmentsToSend : undefined,
       };
@@ -621,104 +809,156 @@ export default function App() {
       }));
     }
 
-    // 5-second client-side cache for identical text-only /trend queries
-    const normalizedQuery = textToSend.toLowerCase().replace(/\s+/g, ' ').trim();
-    const cacheKey = `${chosenNiche}::${aspectRatio}::${normalizedQuery}`;
-    if (willSearchWeb && !forceOffline && !hasAttachments) {
-      const cached = trendCacheRef.current.get(cacheKey);
-      if (cached && Date.now() - cached.timestamp < TREND_CACHE_TTL_MS) {
-        appendAssistantMessage(threadId!, cached.data, chosenNiche);
-        return;
+    await runChatRequest({
+      threadId: threadId!,
+      textToSend,
+      chosenNiche,
+      chosenAspectRatio,
+      attachmentsToSend,
+      willSearchWeb,
+      forceOffline,
+      existingHistory,
+    });
+  };
+
+  const handleRedo = (targetAssistantMsgId: string) => {
+    if (!activeThreadId || isSending) return;
+    const thread = threads.find((t) => t.id === activeThreadId);
+    if (!thread) return;
+
+    const targetIdx = thread.messages.findIndex((m) => m.id === targetAssistantMsgId);
+    if (targetIdx === -1) return;
+
+    // Walk backward to locate the exact user turn for this assistant reply / failed turn
+    let userIdx = -1;
+    for (let i = targetIdx - 1; i >= 0; i--) {
+      if (thread.messages[i].role === 'user') {
+        userIdx = i;
+        break;
       }
     }
+    if (userIdx === -1) return;
 
-    const controller = new AbortController();
-    inFlightAbortRef.current = controller;
-    activeTrendRequestRef.current =
-      willSearchWeb && !forceOffline && threadId
-        ? { text: textToSend, niche: chosenNiche, threadId }
-        : null;
+    const userMsg = thread.messages[userIdx];
+    const slicedMessages = thread.messages.slice(0, userIdx + 1);
+    const existingHistory = thread.messages.slice(0, userIdx).slice(-6).map((m) => ({
+      role: m.role,
+      text: m.text,
+    }));
+    const attachmentsToSend = userMsg.attachments ?? [];
+    const chosenNiche = userMsg.niche ?? niche;
+    const chosenAspectRatio = userMsg.aspectRatio ?? aspectRatio;
+    const willSearchWeb =
+      attachmentsToSend.length === 0 &&
+      (userMsg.mode === 'trend' || userMsg.text.toLowerCase().startsWith('/trend'));
 
-    setIsSearchingWeb(willSearchWeb);
-    setIsForceOffline(forceOffline);
-    setIsSending(true);
+    speechRec.stop();
+    speechSynth.stop();
 
-    try {
-      const res = await fetch('/api/chat', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        signal: controller.signal,
-        body: JSON.stringify({
-          message: textToSend,
-          niche: chosenNiche,
-          aspectRatio,
-          enableSearch: willSearchWeb,
-          forceOffline,
-          history: existingHistory,
-          attachments: attachmentsToSend.map((a) => ({
-            kind: a.kind,
-            name: a.name,
-            mimeType: a.mimeType,
-            dataBase64: a.dataBase64,
-            keyframeImages: a.keyframeImages,
-            note: a.note,
-          })),
-        }),
-      });
+    // Slice conversation back to that exact user turn (removes old reply & anything after)
+    setThreads((prev) =>
+      prev.map((t) =>
+        t.id === thread.id
+          ? { ...t, updatedAt: new Date().toISOString(), messages: slicedMessages }
+          : t
+      )
+    );
 
-      const data = (await res.json()) as ChatApiResponse;
+    void runChatRequest({
+      threadId: thread.id,
+      textToSend: userMsg.text,
+      chosenNiche,
+      chosenAspectRatio,
+      attachmentsToSend,
+      willSearchWeb,
+      existingHistory,
+      bypassCache: true,
+    });
+  };
 
-      if (!res.ok) {
-        throw new Error(data.error || `Request failed (HTTP ${res.status}).`);
-      }
+  const handleEditAndResend = (userMessageId: string, newText: string) => {
+    if (!activeThreadId || isSending) return;
+    const thread = threads.find((t) => t.id === activeThreadId);
+    if (!thread) return;
 
-      if (controller.signal.aborted) return;
+    const userIdx = thread.messages.findIndex(
+      (m) => m.id === userMessageId && m.role === 'user'
+    );
+    if (userIdx === -1) return;
 
-      if (willSearchWeb && !forceOffline) {
-        trendCacheRef.current.set(cacheKey, { timestamp: Date.now(), data });
-      }
+    const originalMsg = thread.messages[userIdx];
+    const attachmentsToSend = originalMsg.attachments ?? [];
+    const trimmed = newText.trim();
+    if (!trimmed && attachmentsToSend.length === 0) return;
 
-      appendAssistantMessage(threadId!, data, chosenNiche);
-    } catch (err) {
-      // Ignore user-initiated aborts (Cancel or Use Offline Ideas)
-      if (
-        controller.signal.aborted ||
-        (err instanceof DOMException && err.name === 'AbortError')
-      ) {
-        return;
-      }
-      const errorMsg: ChatMessage = {
-        id: `msg-e-${Date.now()}`,
-        role: 'assistant',
-        text: '',
-        error: err instanceof Error ? err.message : 'Something went wrong. Please retry.',
-        createdAt: new Date().toISOString(),
-      };
-      setThreads((prev) =>
-        prev.map((t) =>
-          t.id === threadId
-            ? { ...t, updatedAt: new Date().toISOString(), messages: [...t.messages, errorMsg] }
-            : t
-        )
-      );
-    } finally {
-      if (inFlightAbortRef.current === controller) {
-        inFlightAbortRef.current = null;
-        activeTrendRequestRef.current = null;
-        setIsSending(false);
-        setIsSearchingWeb(false);
-        setIsForceOffline(false);
-      }
-    }
+    const chosenNiche = originalMsg.niche ?? niche;
+    const chosenAspectRatio = originalMsg.aspectRatio ?? aspectRatio;
+    const willSearchWeb =
+      attachmentsToSend.length === 0 &&
+      (originalMsg.mode === 'trend' || trimmed.toLowerCase().startsWith('/trend'));
+
+    const updatedUserMsg: ChatMessage = {
+      ...originalMsg,
+      text: trimmed,
+      mode: willSearchWeb ? 'trend' : undefined,
+    };
+
+    const slicedMessages = [...thread.messages.slice(0, userIdx), updatedUserMsg];
+    const existingHistory = thread.messages.slice(0, userIdx).slice(-6).map((m) => ({
+      role: m.role,
+      text: m.text,
+    }));
+
+    speechRec.stop();
+    speechSynth.stop();
+
+    // Update user message in place and drop old reply + subsequent turns
+    setThreads((prev) =>
+      prev.map((t) =>
+        t.id === thread.id
+          ? { ...t, updatedAt: new Date().toISOString(), messages: slicedMessages }
+          : t
+      )
+    );
+
+    void runChatRequest({
+      threadId: thread.id,
+      textToSend: trimmed,
+      chosenNiche,
+      chosenAspectRatio,
+      attachmentsToSend,
+      willSearchWeb,
+      existingHistory,
+      bypassCache: true,
+    });
   };
 
   const handleCancelRequest = () => {
+    const canceledThreadId = inFlightThreadIdRef.current;
     inFlightAbortRef.current?.abort();
     inFlightAbortRef.current = null;
+    inFlightThreadIdRef.current = null;
     activeTrendRequestRef.current = null;
     setIsSending(false);
     setIsSearchingWeb(false);
     setIsForceOffline(false);
+
+    if (canceledThreadId) {
+      const interruptedMsg: ChatMessage = {
+        id: `msg-e-${Date.now()}`,
+        role: 'assistant',
+        text: '',
+        error: 'Request canceled before completion. Tap Retry / Redo to try again.',
+        createdAt: new Date().toISOString(),
+      };
+      setThreads((prev) =>
+        prev.map((t) =>
+          t.id === canceledThreadId
+            ? { ...t, updatedAt: new Date().toISOString(), messages: [...t.messages, interruptedMsg] }
+            : t
+        )
+      );
+    }
   };
 
   const handleUseOfflineIdeas = () => {
@@ -726,8 +966,24 @@ export default function App() {
     if (!req) return;
     inFlightAbortRef.current?.abort();
     inFlightAbortRef.current = null;
+    inFlightThreadIdRef.current = null;
     activeTrendRequestRef.current = null;
-    void sendMessage(req.text, req.niche, true, true, req.threadId);
+    const thread = threads.find((t) => t.id === req.threadId);
+    const existingHistory = (thread?.messages ?? [])
+      .slice(0, -1)
+      .slice(-6)
+      .map((m) => ({ role: m.role, text: m.text }));
+    void runChatRequest({
+      threadId: req.threadId,
+      textToSend: req.text,
+      chosenNiche: req.niche,
+      chosenAspectRatio: req.aspectRatio,
+      attachmentsToSend: [],
+      willSearchWeb: true,
+      forceOffline: true,
+      existingHistory,
+      bypassCache: true,
+    });
   };
 
   const handlePickTrend = (pick: TrendingQuickPick) => {
@@ -909,11 +1165,29 @@ export default function App() {
 
   const applySlashCommand = (template: string) => {
     setInput(template);
+    setAttachMenuOpen(false);
     textareaRef.current?.focus();
   };
 
+  const hasNonDefaultFormat = aspectRatio !== '9:16';
+  const hasNonDefaultNiche = niche !== 'All Trends';
+
+  const handleToggleAutoRead = () => {
+    setAutoRead((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem(AUTO_READ_STORAGE_KEY, String(next));
+      } catch {
+        // ignore
+      }
+      if (!next) speechSynth.stop();
+      return next;
+    });
+  };
+
   return (
-    <div className="flex h-dvh w-full overflow-hidden bg-[#0A0F16] text-slate-100">
+    <MediaLightboxProvider>
+      <div className="flex h-dvh w-full overflow-hidden bg-[#0A0F16] text-slate-100">
       {/* Slim Collapsible Left Sidebar */}
       <ChatSidebar
         threads={threads}
@@ -922,6 +1196,7 @@ export default function App() {
         onCloseMobile={() => setSidebarOpen(false)}
         onNewChat={handleNewChat}
         onSelectThread={(id) => {
+          speechSynth.stop();
           setActiveThreadId(id);
           if (window.innerWidth < 1024) setSidebarOpen(false);
         }}
@@ -1019,34 +1294,44 @@ export default function App() {
                 </div>
               </div>
             ) : (
-              messages.map((msg) => (
-                <ChatMessageBubble
-                  key={msg.id}
-                  message={msg}
-                  onQuickPrompt={(p) => void sendMessage(p)}
-                  onGenerateVoiceover={(params) => void handleGenerateVoiceover(params)}
-                  onChangeVoicePreset={handleChangeVoicePreset}
-                  onUploadMedia={(id, file, sceneId) => void handleUploadMedia(id, file, sceneId)}
-                  onRemoveMedia={handleRemoveMedia}
-                  onRenderCodeFallback={(msgId, card) => {
-                    if (activeThreadId) {
-                      void handleRenderCodeFallback(activeThreadId, msgId, card);
+              messages.map((msg, idx) => {
+                const hasPrecedingUser =
+                  msg.role === 'assistant' &&
+                  messages.slice(0, idx).some((prev) => prev.role === 'user');
+                return (
+                  <ChatMessageBubble
+                    key={msg.id}
+                    message={msg}
+                    onQuickPrompt={(p) => void sendMessage(p)}
+                    onGenerateVoiceover={(params) => void handleGenerateVoiceover(params)}
+                    onChangeVoicePreset={handleChangeVoicePreset}
+                    onUploadMedia={(id, file, sceneId) => void handleUploadMedia(id, file, sceneId)}
+                    onRemoveMedia={handleRemoveMedia}
+                    onRenderCodeFallback={(msgId, card) => {
+                      if (activeThreadId) {
+                        void handleRenderCodeFallback(activeThreadId, msgId, card);
+                      }
+                    }}
+                    onOpenRawCodeModal={(msgId, card) =>
+                      setRawCodeModal({
+                        isOpen: true,
+                        targetMessageId: msgId,
+                        initialCode: card.generatedCode || card.media?.sourceCode,
+                        initialTitle: card.title,
+                        initialCaption: card.displayCaption || card.dialogue,
+                        initialAspectRatio: card.aspectRatio,
+                        audioBase64: card.voiceover?.base64,
+                        audioMimeType: card.voiceover?.mimeType,
+                      })
                     }
-                  }}
-                  onOpenRawCodeModal={(msgId, card) =>
-                    setRawCodeModal({
-                      isOpen: true,
-                      targetMessageId: msgId,
-                      initialCode: card.generatedCode || card.media?.sourceCode,
-                      initialTitle: card.title,
-                      initialCaption: card.displayCaption || card.dialogue,
-                      initialAspectRatio: card.aspectRatio,
-                      audioBase64: card.voiceover?.base64,
-                      audioMimeType: card.voiceover?.mimeType,
-                    })
-                  }
-                />
-              ))
+                    onRedo={handleRedo}
+                    onEditAndResend={handleEditAndResend}
+                    isSending={isSending}
+                    canRedo={hasPrecedingUser}
+                    readAloud={speechSynth}
+                  />
+                );
+              })
             )}
 
             {isSending && (
@@ -1093,74 +1378,94 @@ export default function App() {
           </div>
         </main>
 
-        {/* Sticky Bottom Chat Composer */}
-        <footer className="shrink-0 border-t border-[#1E2C3C] bg-[#0A0F16] px-4 py-3 sm:px-6">
-          <div className="mx-auto w-full max-w-[880px] space-y-2.5">
-            {/* Quick slash commands + Niche selector + Aspect Ratio toggle */}
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex flex-wrap items-center gap-1.5">
-                {SLASH_COMMANDS.map((cmd) => (
-                  <button
-                    key={cmd.command}
-                    type="button"
-                    onClick={() => applySlashCommand(cmd.template)}
-                    title={cmd.description}
-                    className="rounded-md border border-[#243447] bg-[#101720] px-2.5 py-1 font-mono text-[11px] font-medium text-emerald-300 transition-colors hover:border-emerald-500/60 hover:bg-[#152230]"
-                  >
-                    {cmd.command}
-                  </button>
-                ))}
+        {/* Sticky Bottom Chat Composer — Minimal Single-Pill Design */}
+        <footer className="shrink-0 border-t border-[#1E2C3C] bg-[#0A0F16] px-3 py-2.5 sm:px-6 sm:py-3">
+          <div className="mx-auto w-full max-w-[820px] space-y-2">
+            {/* Tiny dismissible pills shown ONLY when non-default format/niche/voice options are active */}
+            {(hasNonDefaultFormat || hasNonDefaultNiche || autoRead) && (
+              <div className="flex flex-wrap items-center gap-1.5 px-1">
+                {hasNonDefaultNiche && (
+                  <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-0.5 text-[11px] font-medium text-emerald-300">
+                    {niche}
+                    <button
+                      type="button"
+                      onClick={() => setNiche('All Trends')}
+                      aria-label={`Clear ${niche} niche`}
+                      className="rounded-full p-0.5 text-emerald-300/80 transition-colors hover:bg-emerald-500/20 hover:text-white"
+                    >
+                      <X className="h-2.5 w-2.5" />
+                    </button>
+                  </span>
+                )}
+                {hasNonDefaultFormat && (
+                  <span className="inline-flex items-center gap-1 rounded-full border border-amber-500/35 bg-amber-500/10 px-2.5 py-0.5 font-mono text-[11px] font-medium text-amber-300">
+                    {aspectRatio}
+                    <button
+                      type="button"
+                      onClick={() => setAspectRatio('9:16')}
+                      aria-label={`Reset aspect ratio from ${aspectRatio} to 9:16`}
+                      className="rounded-full p-0.5 text-amber-300/80 transition-colors hover:bg-amber-500/20 hover:text-white"
+                    >
+                      <X className="h-2.5 w-2.5" />
+                    </button>
+                  </span>
+                )}
+                {autoRead && (
+                  <span className="inline-flex items-center gap-1 rounded-full border border-sky-500/35 bg-sky-500/10 px-2.5 py-0.5 text-[11px] font-medium text-sky-300">
+                    <Volume2 className="h-2.5 w-2.5" />
+                    Auto-Read
+                    <button
+                      type="button"
+                      onClick={handleToggleAutoRead}
+                      aria-label="Turn off Auto-Read"
+                      className="rounded-full p-0.5 text-sky-300/80 transition-colors hover:bg-sky-500/20 hover:text-white"
+                    >
+                      <X className="h-2.5 w-2.5" />
+                    </button>
+                  </span>
+                )}
+              </div>
+            )}
+
+            {/* Live voice listening bar + inline error notice */}
+            {speechRec.isListening && (
+              <div
+                role="status"
+                aria-live="polite"
+                className="flex items-center justify-between gap-2 rounded-2xl border border-rose-500/40 bg-rose-950/35 px-3 py-2 text-xs text-rose-100"
+              >
+                <div className="flex min-w-0 items-center gap-2">
+                  <span className="h-2 w-2 shrink-0 rounded-full bg-rose-400 animate-pulse" />
+                  <span className="truncate">
+                    {speechRec.interimText ? speechRec.interimText : 'Listening… speak your prompt'}
+                  </span>
+                </div>
                 <button
                   type="button"
-                  onClick={() =>
-                    setRawCodeModal({
-                      isOpen: true,
-                      targetMessageId: undefined,
-                      initialCode: undefined,
-                      initialTitle: 'Custom Code Scene',
-                      initialCaption: '',
-                      initialAspectRatio: aspectRatio,
-                    })
-                  }
-                  className="inline-flex items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 py-1 text-[11px] font-semibold text-amber-300 transition-colors hover:border-amber-400/70 hover:bg-amber-500/20"
+                  onClick={speechRec.stop}
+                  className="inline-flex shrink-0 items-center gap-1 rounded-full bg-rose-500/90 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-rose-400"
                 >
-                  <Code2 className="h-3 w-3" />
-                  Paste Raw Code
+                  <Square className="h-2.5 w-2.5 fill-current" />
+                  Stop
                 </button>
               </div>
-
-              <div className="flex flex-wrap items-center gap-2">
-                <select
-                  aria-label="Topic niche"
-                  value={niche}
-                  onChange={(e) => setNiche(e.target.value)}
-                  className="rounded-md border border-[#243447] bg-[#101720] px-2.5 py-1 text-xs font-medium text-slate-200 focus:border-emerald-500 focus:outline-none"
+            )}
+            {speechRec.error && (
+              <div
+                role="alert"
+                className="flex items-center justify-between gap-2 rounded-xl border border-amber-500/35 bg-amber-950/30 px-3 py-1.5 text-[11px] text-amber-200"
+              >
+                <span>{speechRec.error}</span>
+                <button
+                  type="button"
+                  onClick={speechRec.clearError}
+                  aria-label="Dismiss voice notice"
+                  className="rounded p-0.5 text-amber-300/80 hover:text-white"
                 >
-                  {NICHE_OPTIONS.map((opt) => (
-                    <option key={opt} value={opt}>
-                      {opt}
-                    </option>
-                  ))}
-                </select>
-
-                <div className="flex items-center rounded-md border border-[#243447] bg-[#101720] p-0.5">
-                  {ASPECT_RATIO_OPTIONS.map((ratio) => (
-                    <button
-                      key={ratio}
-                      type="button"
-                      onClick={() => setAspectRatio(ratio)}
-                      className={`rounded px-2 py-0.5 font-mono text-[11px] font-medium transition-colors ${
-                        aspectRatio === ratio
-                          ? 'bg-emerald-500 text-slate-950'
-                          : 'text-slate-400 hover:text-slate-200'
-                      }`}
-                    >
-                      {ratio}
-                    </button>
-                  ))}
-                </div>
+                  <X className="h-3 w-3" />
+                </button>
               </div>
-            </div>
+            )}
 
             {/* Pending attachment chips with optional per-attachment note */}
             {(pendingAttachments.length > 0 || attachBusy || attachError) && (
@@ -1228,8 +1533,8 @@ export default function App() {
               </div>
             )}
 
-            {/* Composer Box */}
-            <div className="relative flex items-end gap-2 rounded-xl border border-[#263649] bg-[#101720] p-2 focus-within:border-emerald-500">
+            {/* Single compact pill: [ + ] [ Short placeholder input ] [ Send ] */}
+            <div className="relative flex items-center gap-1.5 rounded-3xl border border-[#263649] bg-[#101720] px-2 py-1.5 transition-colors focus-within:border-emerald-500/80 sm:gap-2">
               {/* Hidden file pickers */}
               <input
                 ref={imageInputRef}
@@ -1253,41 +1558,176 @@ export default function App() {
                 className="hidden"
               />
 
-              {/* + Attachment Button & Popover */}
-              <div className="relative shrink-0">
+              {/* + Unified Tools & Attachment Popover */}
+              <div ref={attachMenuRef} className="relative shrink-0 self-end">
                 <button
                   type="button"
-                  disabled={isSending || attachBusy || pendingAttachments.length >= 4}
+                  disabled={isSending || attachBusy}
                   onClick={() => setAttachMenuOpen((prev) => !prev)}
-                  aria-label="Attach image or video"
-                  title="Attach photo or video"
-                  className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-[#263649] bg-[#141E2B] text-slate-200 transition-colors hover:border-emerald-500/60 hover:text-emerald-300 disabled:opacity-50"
+                  aria-label="Open attachments, modes, and format menu"
+                  aria-expanded={attachMenuOpen}
+                  title="Attach, Quick Modes & Format"
+                  className="inline-flex h-9 w-9 items-center justify-center rounded-full border border-[#263649] bg-[#141E2B] text-slate-200 transition-colors hover:border-emerald-500/60 hover:text-emerald-300 disabled:opacity-50"
                 >
-                  <Plus className={`h-4 w-4 transition-transform ${attachMenuOpen ? 'rotate-45' : ''}`} />
+                  <Plus
+                    className={`h-4 w-4 transition-transform duration-150 ${attachMenuOpen ? 'rotate-45 text-emerald-300' : ''}`}
+                  />
                 </button>
+
                 {attachMenuOpen && (
                   <div
                     role="menu"
-                    className="absolute bottom-12 left-0 z-30 w-52 overflow-hidden rounded-xl border border-[#2A3B50] bg-[#0D141D] p-1.5 shadow-2xl"
+                    aria-label="Composer options"
+                    className="absolute bottom-12 left-0 z-40 w-[276px] max-w-[calc(100vw-2rem)] overflow-hidden rounded-2xl border border-[#2A3B50] bg-[#0D141D] p-2 shadow-2xl"
                   >
-                    <button
-                      type="button"
-                      role="menuitem"
-                      onClick={() => imageInputRef.current?.click()}
-                      className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-xs font-medium text-slate-200 transition-colors hover:bg-[#172331] hover:text-emerald-300"
-                    >
-                      <ImagePlus className="h-4 w-4 text-emerald-400" />
-                      Attach Photo (image)
-                    </button>
-                    <button
-                      type="button"
-                      role="menuitem"
-                      onClick={() => videoInputRef.current?.click()}
-                      className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-xs font-medium text-slate-200 transition-colors hover:bg-[#172331] hover:text-amber-300"
-                    >
-                      <Film className="h-4 w-4 text-amber-400" />
-                      Attach Video (clip)
-                    </button>
+                    {/* Section A: Attach Media */}
+                    <div className="space-y-0.5 pb-2">
+                      <div className="flex items-center justify-between px-2.5 pb-1">
+                        <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                          Attach Media
+                        </span>
+                        {pendingAttachments.length >= 4 && (
+                          <span className="text-[10px] text-amber-300">4/4 max</span>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={pendingAttachments.length >= 4}
+                        onClick={() => imageInputRef.current?.click()}
+                        className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-xs font-medium text-slate-200 transition-colors hover:bg-[#172331] hover:text-emerald-300 disabled:cursor-not-allowed disabled:opacity-45"
+                      >
+                        <ImagePlus className="h-4 w-4 shrink-0 text-emerald-400" />
+                        Upload Photo
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={pendingAttachments.length >= 4}
+                        onClick={() => videoInputRef.current?.click()}
+                        className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-xs font-medium text-slate-200 transition-colors hover:bg-[#172331] hover:text-amber-300 disabled:cursor-not-allowed disabled:opacity-45"
+                      >
+                        <Film className="h-4 w-4 shrink-0 text-amber-400" />
+                        Upload Video
+                      </button>
+                    </div>
+
+                    <div className="my-1 border-t border-[#1E2C3C]" />
+
+                    {/* Section B: Quick Modes */}
+                    <div className="space-y-0.5 py-1.5">
+                      <p className="px-2.5 pb-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                        Quick Modes
+                      </p>
+                      <div className="grid grid-cols-2 gap-1 px-1">
+                        {SLASH_COMMANDS.map((cmd) => (
+                          <button
+                            key={cmd.command}
+                            type="button"
+                            role="menuitem"
+                            onClick={() => applySlashCommand(cmd.template)}
+                            title={cmd.description}
+                            className="flex flex-col items-start rounded-xl border border-[#1E2C3C] bg-[#101720] px-2.5 py-1.5 text-left transition-colors hover:border-emerald-500/50 hover:bg-[#162230]"
+                          >
+                            <span className="font-mono text-[11px] font-semibold text-emerald-300">
+                              {cmd.command}
+                            </span>
+                            <span className="truncate text-[10px] text-slate-400">
+                              {cmd.command === '/trend' ? 'Live Search' : cmd.label.replace('Safe ', '')}
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setAttachMenuOpen(false);
+                          setRawCodeModal({
+                            isOpen: true,
+                            targetMessageId: undefined,
+                            initialCode: undefined,
+                            initialTitle: 'Custom Code Scene',
+                            initialCaption: '',
+                            initialAspectRatio: aspectRatio,
+                          });
+                        }}
+                        className="mt-1 flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-xs font-medium text-amber-300 transition-colors hover:bg-amber-500/10"
+                      >
+                        <Code2 className="h-4 w-4 shrink-0 text-amber-400" />
+                        Paste Raw Code
+                      </button>
+                    </div>
+
+                    <div className="my-1 border-t border-[#1E2C3C]" />
+
+                    {/* Section C: Format & Niche */}
+                    <div className="space-y-2.5 px-2 pt-1.5 pb-1">
+                      <p className="px-0.5 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                        Format & Niche
+                      </p>
+                      <div className="space-y-1">
+                        <span className="block px-0.5 text-[10px] text-slate-500">Aspect Ratio</span>
+                        <div className="grid grid-cols-3 gap-1 rounded-xl border border-[#223041] bg-[#0A0F16] p-1">
+                          {ASPECT_RATIO_OPTIONS.map((ratio) => (
+                            <button
+                              key={ratio}
+                              type="button"
+                              onClick={() => setAspectRatio(ratio)}
+                              className={`rounded-lg py-1 font-mono text-[11px] font-semibold transition-colors ${
+                                aspectRatio === ratio
+                                  ? 'bg-emerald-500 text-slate-950'
+                                  : 'text-slate-400 hover:text-slate-200'
+                              }`}
+                            >
+                              {ratio}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                      <div className="space-y-1">
+                        <label
+                          htmlFor="composer-niche-select"
+                          className="block px-0.5 text-[10px] text-slate-500"
+                        >
+                          Topic Niche
+                        </label>
+                        <select
+                          id="composer-niche-select"
+                          aria-label="Topic niche"
+                          value={niche}
+                          onChange={(e) => setNiche(e.target.value)}
+                          className="w-full rounded-xl border border-[#243447] bg-[#0A0F16] px-2.5 py-2 text-xs font-medium text-slate-200 focus:border-emerald-500 focus:outline-none"
+                        >
+                          {NICHE_OPTIONS.map((opt) => (
+                            <option key={opt} value={opt}>
+                              {opt}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <button
+                        type="button"
+                        role="menuitemcheckbox"
+                        aria-checked={autoRead}
+                        onClick={handleToggleAutoRead}
+                        className="flex w-full items-center justify-between gap-2 rounded-xl border border-[#1E2C3C] bg-[#0A0F16] px-2.5 py-2 text-xs font-medium text-slate-200 transition-colors hover:border-emerald-500/45"
+                      >
+                        <span className="inline-flex items-center gap-2">
+                          <Volume2 className={`h-3.5 w-3.5 ${autoRead ? 'text-emerald-400' : 'text-slate-400'}`} />
+                          Auto-Read Replies
+                        </span>
+                        <span
+                          className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                            autoRead
+                              ? 'bg-emerald-500/20 text-emerald-300'
+                              : 'bg-[#16212E] text-slate-400'
+                          }`}
+                        >
+                          {autoRead ? 'On' : 'Off'}
+                        </span>
+                      </button>
+                    </div>
                   </div>
                 )}
               </div>
@@ -1298,26 +1738,51 @@ export default function App() {
                 value={input}
                 onChange={(e) => setInput(e.target.value)}
                 onKeyDown={handleKeyDown}
-                placeholder={
-                  pendingAttachments.length > 0
-                    ? 'Ask about your attached media (e.g. Explain this clip, Make a 9:16 parody)...'
-                    : "Ask what's trending, or try /trend football, /image, /video, /skit..."
-                }
-                className="max-h-32 min-h-[38px] flex-1 resize-none bg-transparent px-2 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none"
+                placeholder="Ask anything or /trend..."
+                className={`min-h-[36px] min-w-0 flex-1 resize-none bg-transparent px-1.5 py-2 text-sm text-slate-100 placeholder:truncate placeholder:whitespace-nowrap placeholder:text-slate-500 focus:outline-none ${
+                  input ? 'max-h-32 overflow-y-auto' : 'truncate whitespace-nowrap overflow-hidden'
+                }`}
               />
+
+              {/* Mic Input Button (Web Speech API) */}
+              <button
+                type="button"
+                disabled={isSending}
+                onClick={speechRec.toggle}
+                aria-label={speechRec.isListening ? 'Stop voice input' : 'Start voice input'}
+                title={
+                  speechRec.isListening
+                    ? 'Stop listening'
+                    : speechRec.isSupported
+                    ? 'Dictate prompt with mic'
+                    : 'Voice input unavailable in this browser'
+                }
+                className={`inline-flex h-9 w-9 shrink-0 items-center justify-center self-end rounded-full border transition-colors disabled:opacity-50 ${
+                  speechRec.isListening
+                    ? 'border-rose-500/70 bg-rose-500/20 text-rose-300 hover:bg-rose-500/30'
+                    : 'border-[#263649] bg-[#141E2B] text-slate-300 hover:border-emerald-500/60 hover:text-emerald-300'
+                }`}
+              >
+                {speechRec.isListening ? (
+                  <Square className="h-3.5 w-3.5 fill-current" />
+                ) : (
+                  <Mic className="h-4 w-4" />
+                )}
+              </button>
+
               <button
                 type="button"
                 disabled={(!input.trim() && pendingAttachments.length === 0) || isSending || attachBusy}
                 onClick={() => void sendMessage()}
                 aria-label="Send message"
-                className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg bg-emerald-500 px-3.5 text-xs font-semibold text-slate-950 transition-colors hover:bg-emerald-400 disabled:cursor-not-allowed disabled:bg-emerald-900/40 disabled:text-emerald-200/40"
+                className="inline-flex h-9 shrink-0 items-center justify-center gap-1.5 self-end rounded-full bg-emerald-500 px-3.5 text-xs font-semibold text-slate-950 transition-colors hover:bg-emerald-400 disabled:cursor-not-allowed disabled:bg-emerald-900/40 disabled:text-emerald-200/40"
               >
                 {isSending ? (
                   <Loader2 className="h-4 w-4 animate-spin" />
                 ) : (
                   <Send className="h-3.5 w-3.5" />
                 )}
-                Send
+                <span className="hidden sm:inline">Send</span>
               </button>
             </div>
           </div>
@@ -1336,6 +1801,7 @@ export default function App() {
         audioMimeType={rawCodeModal.audioMimeType}
         onAttachMedia={handleAttachRawCodeMedia}
       />
-    </div>
+      </div>
+    </MediaLightboxProvider>
   );
 }

@@ -1,6 +1,14 @@
 import type { AspectRatio, CaptionStyle, SkitData } from '../types';
 import { BACKDROP_IMAGE_URL } from './chatConstants';
+import { buildTimestampedFilename, downloadMedia } from './downloadMedia';
 import { getSfxOffsetMs, renderSfxToAudioBuffer } from './sfxEngine';
+
+export interface ExportedReelResult {
+  blob: Blob;
+  url: string;
+  filename: string;
+  mimeType: string;
+}
 
 export function base64ToBlob(base64: string, mimeType = 'audio/wav'): Blob {
   const binary = atob(base64);
@@ -9,17 +17,6 @@ export function base64ToBlob(base64: string, mimeType = 'audio/wav'): Blob {
     bytes[i] = binary.charCodeAt(i);
   }
   return new Blob([bytes], { type: mimeType });
-}
-
-function triggerDownload(blob: Blob, filename: string) {
-  const url = URL.createObjectURL(blob);
-  const anchor = document.createElement('a');
-  anchor.href = url;
-  anchor.download = filename;
-  document.body.appendChild(anchor);
-  anchor.click();
-  document.body.removeChild(anchor);
-  setTimeout(() => URL.revokeObjectURL(url), 4000);
 }
 
 function slugify(value: string): string {
@@ -57,9 +54,11 @@ export function downloadSkitScriptTxt(skit: SkitData) {
     lines.push(``);
   });
 
-  triggerDownload(
+  const filename = buildTimestampedFilename('script', 'txt', `${slugify(skit.title)}-script`);
+  return downloadMedia(
     new Blob([lines.join('\n')], { type: 'text/plain;charset=utf-8' }),
-    `${slugify(skit.title)}-script.txt`
+    filename,
+    'text/plain;charset=utf-8'
   );
 }
 
@@ -146,7 +145,7 @@ export async function exportSkitWebm(
   skit: SkitData,
   captionStyle: CaptionStyle,
   onProgress: (percent: number, status: string) => void
-): Promise<void> {
+): Promise<ExportedReelResult> {
   if (typeof MediaRecorder === 'undefined') {
     throw new Error('Video export is not supported in this browser. Try Chrome, Edge, or Firefox.');
   }
@@ -375,10 +374,18 @@ export async function exportSkitWebm(
       }
     }
   } finally {
-    recorder.stop();
-    const blob = await stopped;
+    if (recorder.state !== 'inactive') {
+      recorder.stop();
+    }
     await audioCtx.close().catch(() => {});
-    onProgress(100, 'Export ready');
-    triggerDownload(blob, `${slugify(skit.title)}-${skit.aspectRatio.replace(':', 'x')}.webm`);
   }
+  const blob = await stopped;
+  const filename = buildTimestampedFilename(
+    'reel',
+    'webm',
+    `${slugify(skit.title)}-${skit.aspectRatio.replace(':', 'x')}`
+  );
+  const url = URL.createObjectURL(blob);
+  onProgress(100, 'Export ready');
+  return { blob, url, filename, mimeType: mime };
 }

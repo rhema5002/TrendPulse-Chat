@@ -4,6 +4,7 @@ import {
   Film,
   Image as ImageIcon,
   Loader2,
+  Maximize2,
   Play,
   RefreshCw,
   ShieldCheck,
@@ -16,12 +17,13 @@ import {
   CODE_FORMAT_LABELS,
   CODE_STARTER_TEMPLATES,
   detectCodeFormat,
-  downloadCodeFile,
   getCanvasDimensions,
   recordCodeToWebm,
   renderCodeToPng,
 } from '../lib/codeRenderer';
+import { buildTimestampedFilename } from '../lib/downloadMedia';
 import type { AspectRatio, CodeRenderFormat, MediaSlotState } from '../types';
+import { useMediaLightbox } from './MediaLightbox';
 
 export interface RawCodeAttachPayload {
   title: string;
@@ -69,6 +71,7 @@ export function RawCodeStudioModal({
   const [isRecordingWebm, setIsRecordingWebm] = useState(false);
   const [recordProgress, setRecordProgress] = useState(0);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const { openMedia, triggerDownload } = useMediaLightbox();
   const [lastOutput, setLastOutput] = useState<{
     kind: 'image' | 'video';
     url: string;
@@ -107,6 +110,33 @@ export function RawCodeStudioModal({
   if (!isOpen) return null;
 
   const isBusy = isRenderingPng || isRecordingWebm;
+
+  const handleDownloadRawCode = () => {
+    const ext = detectedFormat === 'svg' ? 'svg' : 'html';
+    const mime =
+      detectedFormat === 'svg' ? 'image/svg+xml;charset=utf-8' : 'text/html;charset=utf-8';
+    const content =
+      detectedFormat === 'svg'
+        ? code
+        : buildSandboxedSrcDoc({
+            code,
+            format: detectedFormat,
+            width: dims.width,
+            height: dims.height,
+            mode: 'preview',
+            durationSeconds,
+          });
+    void triggerDownload(content, buildTimestampedFilename('code', ext, title), mime);
+  };
+
+  const getOutputFilename = () => {
+    if (!lastOutput) return '';
+    return buildTimestampedFilename(
+      lastOutput.kind === 'video' ? 'video' : 'image',
+      lastOutput.kind === 'video' ? 'webm' : 'png',
+      title
+    );
+  };
 
   const handleRenderPng = async () => {
     if (!code.trim() || isBusy) return;
@@ -344,7 +374,7 @@ export function RawCodeStudioModal({
                 <span>{errorMsg}</span>
                 <button
                   type="button"
-                  onClick={() => downloadCodeFile(code, detectedFormat, title)}
+                  onClick={handleDownloadRawCode}
                   className="inline-flex items-center gap-1 rounded bg-amber-500 px-2 py-1 text-[11px] font-semibold text-slate-950 hover:bg-amber-400"
                 >
                   <Download className="h-3 w-3" />
@@ -396,7 +426,7 @@ export function RawCodeStudioModal({
 
               <button
                 type="button"
-                onClick={() => downloadCodeFile(code, detectedFormat, title)}
+                onClick={handleDownloadRawCode}
                 className="inline-flex items-center gap-1.5 rounded-lg border border-[#2A3B50] bg-[#101720] px-3 py-2 text-xs font-medium text-slate-200 hover:border-emerald-500/50"
               >
                 <Download className="h-3.5 w-3.5" />
@@ -432,7 +462,17 @@ export function RawCodeStudioModal({
                   <img
                     src={lastOutput.url}
                     alt="Rendered PNG output"
-                    className="h-full w-full object-contain"
+                    onClick={() =>
+                      openMedia({
+                        kind: 'image',
+                        url: lastOutput.url,
+                        title: title || 'Rendered PNG Snapshot',
+                        filename: getOutputFilename(),
+                        mimeType: lastOutput.mimeType,
+                      })
+                    }
+                    title="Click to view full-screen"
+                    className="h-full w-full cursor-zoom-in object-contain"
                   />
                 )
               ) : (
@@ -456,23 +496,45 @@ export function RawCodeStudioModal({
                   <Play className="h-3.5 w-3.5" />
                   {targetMessageId ? 'Attach to Scene Card' : 'Post Scene Card to Chat'}
                 </button>
-                <div className="flex gap-2">
-                  <a
-                    href={lastOutput.url}
-                    download={`${(title || 'trendpulse-render').toLowerCase().replace(/[^a-z0-9-_]+/g, '-')}.${lastOutput.kind === 'video' ? 'webm' : 'png'}`}
-                    className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg border border-[#2A3B50] bg-[#101720] px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-emerald-500/60"
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      openMedia({
+                        kind: lastOutput.kind,
+                        url: lastOutput.url,
+                        title: title || 'Raw Code Render',
+                        filename: getOutputFilename(),
+                        mimeType: lastOutput.mimeType,
+                      })
+                    }
+                    className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-[#2A3B50] bg-[#101720] px-2.5 py-1.5 text-xs font-medium text-slate-200 hover:border-emerald-500/60"
+                  >
+                    <Maximize2 className="h-3.5 w-3.5" />
+                    {lastOutput.kind === 'video' ? 'Expand' : 'Preview'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void triggerDownload(
+                        lastOutput.url,
+                        getOutputFilename(),
+                        lastOutput.mimeType
+                      )
+                    }
+                    className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-1.5 text-xs font-semibold text-emerald-200 hover:bg-emerald-500/25"
                   >
                     <Download className="h-3.5 w-3.5" />
                     Download {lastOutput.kind === 'video' ? 'WebM' : 'PNG'}
-                  </a>
-                  <button
-                    type="button"
-                    onClick={() => setLastOutput(null)}
-                    className="rounded-lg border border-[#2A3B50] bg-[#101720] px-3 py-1.5 text-xs font-medium text-slate-300 hover:text-white"
-                  >
-                    Back to Live
                   </button>
                 </div>
+                <button
+                  type="button"
+                  onClick={() => setLastOutput(null)}
+                  className="w-full rounded-lg border border-[#2A3B50] bg-[#101720] px-3 py-1.5 text-xs font-medium text-slate-300 hover:text-white"
+                >
+                  Back to Live Preview
+                </button>
               </div>
             )}
           </div>

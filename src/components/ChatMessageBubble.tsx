@@ -2,21 +2,31 @@ import {
   Check,
   Code2,
   Copy,
+  Download,
   ExternalLink,
   Image as ImageIcon,
   Loader2,
+  Maximize2,
   Mic,
+  Pause,
+  Pencil,
   Play,
+  RotateCcw,
   ShieldCheck,
   Sparkles,
+  Square,
   Trash2,
   Upload,
   Video,
   Volume2,
   WifiOff,
+  X,
 } from 'lucide-react';
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
+import type { SpeechSynthesisController } from '../lib/browserSpeech';
 import { FREE_GENERATORS, VOICE_PRESETS } from '../lib/chatConstants';
+import { buildTimestampedFilename, extensionFromMimeType } from '../lib/downloadMedia';
+import { base64ToBlob } from '../lib/reelExporter';
 import { playSfxNow } from '../lib/sfxEngine';
 import type {
   ChatMessage,
@@ -27,6 +37,7 @@ import type {
   VoicePresetId,
 } from '../types';
 import { InlineReelPlayer } from './InlineReelPlayer';
+import { useMediaLightbox } from './MediaLightbox';
 
 interface ChatMessageBubbleProps {
   message: ChatMessage;
@@ -43,6 +54,71 @@ interface ChatMessageBubbleProps {
   onRemoveMedia: (messageId: string, sceneId?: string) => void;
   onRenderCodeFallback?: (messageId: string, card: PromptCardData) => void;
   onOpenRawCodeModal?: (messageId: string, card: PromptCardData) => void;
+  onRedo?: (messageId: string) => void;
+  onEditAndResend?: (messageId: string, newText: string) => void;
+  isSending?: boolean;
+  canRedo?: boolean;
+  readAloud?: SpeechSynthesisController;
+}
+
+function ReadAloudControls({
+  id,
+  text,
+  readAloud,
+  compact = false,
+}: {
+  id: string;
+  text: string;
+  readAloud?: SpeechSynthesisController;
+  compact?: boolean;
+}) {
+  if (!readAloud || !text.trim()) return null;
+  const isActive = readAloud.activeId === id && readAloud.isSpeaking;
+  const hasError = readAloud.errorId === id && Boolean(readAloud.error);
+
+  return (
+    <div className="inline-flex flex-wrap items-center gap-1">
+      {isActive ? (
+        <>
+          <button
+            type="button"
+            onClick={() => (readAloud.isPaused ? readAloud.resume() : readAloud.pause())}
+            title={readAloud.isPaused ? 'Resume reading' : 'Pause reading'}
+            className="inline-flex items-center gap-1 rounded-md border border-emerald-500/45 bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-300 transition-colors hover:bg-emerald-500/25"
+          >
+            {readAloud.isPaused ? <Play className="h-2.5 w-2.5" /> : <Pause className="h-2.5 w-2.5" />}
+            {readAloud.isPaused ? 'Resume' : 'Pause'}
+          </button>
+          <button
+            type="button"
+            onClick={readAloud.stop}
+            title="Stop reading"
+            aria-label="Stop reading aloud"
+            className="inline-flex items-center gap-1 rounded-md border border-[#2A3B50] bg-[#0B1117] px-2 py-0.5 text-[10px] font-medium text-slate-300 transition-colors hover:border-red-500/50 hover:text-red-300"
+          >
+            <Square className="h-2.5 w-2.5 fill-current" />
+            Stop
+          </button>
+        </>
+      ) : (
+        <button
+          type="button"
+          onClick={() => readAloud.speak(id, text)}
+          title={readAloud.isSupported ? 'Read aloud with browser voice' : 'Browser TTS unavailable'}
+          aria-label="Read aloud"
+          className={`inline-flex items-center gap-1 rounded-md border border-[#263649] bg-[#0B1117] font-medium text-slate-300 transition-colors hover:border-emerald-500/50 hover:text-emerald-300 whitespace-nowrap ${
+            compact ? 'px-2 py-0.5 text-[10px]' : 'px-2.5 py-1 text-[11px]'
+          }`}
+        >
+          <Volume2 className="h-3 w-3 text-emerald-400" />
+          Read Aloud
+        </button>
+      )}
+      {hasError && (
+        <span className="text-[10px] text-amber-300">{readAloud.error}</span>
+      )}
+    </div>
+  );
 }
 
 function CopyButton({
@@ -137,14 +213,52 @@ function SafeFormattedText({ text }: { text: string }) {
   );
 }
 
+function VoiceoverAudioBar({
+  url,
+  base64,
+  mimeType,
+  label,
+}: {
+  url: string;
+  base64?: string;
+  mimeType?: string;
+  label?: string;
+}) {
+  const { triggerDownload } = useMediaLightbox();
+  const ext = extensionFromMimeType(mimeType, 'wav');
+  const filename = buildTimestampedFilename('audio', ext, label || 'voiceover');
+
+  const handleDownload = () => {
+    const source = base64 ? base64ToBlob(base64, mimeType || 'audio/wav') : url;
+    void triggerDownload(source, filename, mimeType || 'audio/wav');
+  };
+
+  return (
+    <div className="flex flex-wrap items-center gap-2">
+      <audio controls src={url} className="h-8 min-w-[180px] flex-1" preload="metadata" />
+      <button
+        type="button"
+        onClick={handleDownload}
+        title={`Download voiceover (.${ext})`}
+        className="inline-flex shrink-0 items-center gap-1 rounded-md border border-[#2A3B50] bg-[#101720] px-2.5 py-1.5 text-[11px] font-medium text-slate-200 transition-colors hover:border-emerald-500/60 hover:text-emerald-300 whitespace-nowrap"
+      >
+        <Download className="h-3 w-3 text-emerald-400" />
+        .{ext}
+      </button>
+    </div>
+  );
+}
+
 function MediaUploadSlot({
   media,
+  title,
   aspectRatio,
   isRendering,
   onUpload,
   onRemove,
 }: {
   media?: MediaSlotState;
+  title?: string;
   aspectRatio: string;
   isRendering?: boolean;
   onUpload: (file: File) => void;
@@ -152,6 +266,7 @@ function MediaUploadSlot({
 }) {
   const inputRef = useRef<HTMLInputElement>(null);
   const [dragging, setDragging] = useState(false);
+  const { openMedia, triggerDownload } = useMediaLightbox();
 
   const aspectCls =
     aspectRatio === '16:9'
@@ -159,6 +274,31 @@ function MediaUploadSlot({
       : aspectRatio === '1:1'
       ? 'aspect-square w-[148px]'
       : 'aspect-[9/16] w-[144px]';
+
+  const slotFilename = media
+    ? buildTimestampedFilename(
+        media.kind === 'video' ? 'video' : 'image',
+        extensionFromMimeType(media.mimeType, media.kind === 'video' ? 'webm' : 'png'),
+        title || media.name
+      )
+    : '';
+
+  const handleOpenPreview = () => {
+    if (!media?.url) return;
+    openMedia({
+      kind: media.kind === 'video' ? 'video' : 'image',
+      url: media.url,
+      title: title || media.name || 'Scene Media',
+      filename: slotFilename,
+      mimeType: media.mimeType,
+      svgSource: media.codeFormat === 'svg' ? media.sourceCode : undefined,
+    });
+  };
+
+  const handleDownloadMedia = () => {
+    if (!media?.url) return;
+    void triggerDownload(media.url, slotFilename, media.mimeType);
+  };
 
   return (
     <div className="shrink-0 space-y-1.5">
@@ -197,9 +337,14 @@ function MediaUploadSlot({
             ) : (
               <img
                 src={media.url}
-                alt={media.name || 'Rendered scene'}
+                alt={media.name || title || 'Rendered scene'}
                 referrerPolicy="no-referrer"
-                className="h-full w-full object-cover"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  handleOpenPreview();
+                }}
+                title="Click to view full-screen"
+                className="h-full w-full cursor-zoom-in object-cover"
               />
             )}
             <div className="absolute top-1.5 right-1.5 flex gap-1">
@@ -242,6 +387,31 @@ function MediaUploadSlot({
           className="hidden"
         />
       </div>
+
+      {/* Consistent Preview / Expand & Download actions for EVERY media slot */}
+      {media?.url && !isRendering && (
+        <div className="grid grid-cols-2 gap-1">
+          <button
+            type="button"
+            onClick={handleOpenPreview}
+            title={media.kind === 'video' ? 'Expand video full-screen' : 'Preview image full-screen'}
+            className="inline-flex items-center justify-center gap-1 rounded border border-[#2A3B50] bg-[#101720] px-1.5 py-1 text-[10px] font-medium text-slate-200 transition-colors hover:border-emerald-500/60 hover:text-emerald-300"
+          >
+            <Maximize2 className="h-2.5 w-2.5 shrink-0" />
+            {media.kind === 'video' ? 'Expand' : 'Preview'}
+          </button>
+          <button
+            type="button"
+            onClick={handleDownloadMedia}
+            title={media.kind === 'video' ? 'Download video' : 'Download image'}
+            className="inline-flex items-center justify-center gap-1 rounded border border-emerald-500/40 bg-emerald-500/15 px-1.5 py-1 text-[10px] font-semibold text-emerald-200 transition-colors hover:bg-emerald-500/25"
+          >
+            <Download className="h-2.5 w-2.5 shrink-0" />
+            Download
+          </button>
+        </div>
+      )}
+
       {media?.renderSource === 'code_fallback' && (
         <div className="inline-flex w-full items-center justify-center gap-1 rounded border border-amber-500/35 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-300">
           <Code2 className="h-2.5 w-2.5 shrink-0" />
@@ -287,6 +457,7 @@ function SinglePromptCard({
   onRemoveMedia,
   onRenderCodeFallback,
   onOpenRawCodeModal,
+  readAloud,
 }: {
   card: PromptCardData;
   messageId: string;
@@ -296,6 +467,7 @@ function SinglePromptCard({
   onRemoveMedia: ChatMessageBubbleProps['onRemoveMedia'];
   onRenderCodeFallback?: ChatMessageBubbleProps['onRenderCodeFallback'];
   onOpenRawCodeModal?: ChatMessageBubbleProps['onOpenRawCodeModal'];
+  readAloud?: SpeechSynthesisController;
 }) {
   const [voiceLine, setVoiceLine] = useState(
     card.dialogue || card.displayCaption || card.title || 'Check out this viral scene!'
@@ -310,15 +482,24 @@ function SinglePromptCard({
             <p className="text-xs font-medium text-amber-300">{card.displayCaption}</p>
           )}
         </div>
-        <span className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-400">
-          <ShieldCheck className="h-3.5 w-3.5" />
-          Safe Visual Prompt · {card.aspectRatio}
-        </span>
+        <div className="flex flex-wrap items-center gap-2">
+          <ReadAloudControls
+            id={`card-${card.id}`}
+            text={`${card.title}. ${card.displayCaption || ''}. ${voiceLine}`}
+            readAloud={readAloud}
+            compact
+          />
+          <span className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-400">
+            <ShieldCheck className="h-3.5 w-3.5" />
+            Safe Visual Prompt · {card.aspectRatio}
+          </span>
+        </div>
       </div>
 
       <div className="mt-3 flex flex-col gap-3 sm:flex-row">
         <MediaUploadSlot
           media={card.media}
+          title={card.title}
           aspectRatio={card.aspectRatio}
           isRendering={card.codeRendering}
           onUpload={(f) => onUploadMedia(messageId, f)}
@@ -444,7 +625,12 @@ function SinglePromptCard({
               <p className="text-xs text-red-300">{card.voiceover.error}</p>
             )}
             {card.voiceover?.url && (
-              <audio controls src={card.voiceover.url} className="h-8 w-full" preload="metadata" />
+              <VoiceoverAudioBar
+                url={card.voiceover.url}
+                base64={card.voiceover.base64}
+                mimeType={card.voiceover.mimeType}
+                label={card.title}
+              />
             )}
           </div>
         </div>
@@ -501,6 +687,7 @@ function SkitSceneRow({
       <div className="mt-3 flex flex-col gap-3 sm:flex-row">
         <MediaUploadSlot
           media={scene.media}
+          title={`scene-${scene.sceneNumber}-${scene.title}`}
           aspectRatio={aspectRatio}
           onUpload={(f) => onUploadMedia(messageId, f, scene.id)}
           onRemove={() => onRemoveMedia(messageId, scene.id)}
@@ -575,7 +762,12 @@ function SkitSceneRow({
             <p className="text-[11px] text-red-300">{scene.voiceover.error}</p>
           )}
           {scene.voiceover?.url && (
-            <audio controls src={scene.voiceover.url} className="h-8 w-full" preload="metadata" />
+            <VoiceoverAudioBar
+              url={scene.voiceover.url}
+              base64={scene.voiceover.base64}
+              mimeType={scene.voiceover.mimeType}
+              label={`scene-${scene.sceneNumber}-${scene.title}`}
+            />
           )}
         </div>
       </div>
@@ -592,61 +784,214 @@ export function ChatMessageBubble({
   onRemoveMedia,
   onRenderCodeFallback,
   onOpenRawCodeModal,
+  onRedo,
+  onEditAndResend,
+  isSending = false,
+  canRedo = false,
+  readAloud,
 }: ChatMessageBubbleProps) {
+  const [isEditing, setIsEditing] = useState(false);
+  const [draftText, setDraftText] = useState(message.text);
+  const editTextareaRef = useRef<HTMLTextAreaElement>(null);
+  const { openMedia, triggerDownload } = useMediaLightbox();
+
+  useEffect(() => {
+    if (isEditing) {
+      setDraftText(message.text);
+      setTimeout(() => {
+        const el = editTextareaRef.current;
+        if (el) {
+          el.focus();
+          el.setSelectionRange(el.value.length, el.value.length);
+        }
+      }, 0);
+    }
+  }, [isEditing, message.text]);
+
   if (message.role === 'user') {
+    const hasAttachments = Boolean(message.attachments && message.attachments.length > 0);
+    const trimmedDraft = draftText.trim();
+    const canSave = (trimmedDraft.length > 0 || hasAttachments) && !isSending;
+
+    const handleSubmitEdit = () => {
+      if (!canSave || !onEditAndResend) return;
+      setIsEditing(false);
+      onEditAndResend(message.id, trimmedDraft);
+    };
+
+    const handleEditKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setIsEditing(false);
+        setDraftText(message.text);
+      } else if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        handleSubmitEdit();
+      }
+    };
+
     return (
       <div className="flex justify-end">
-        <div className="max-w-[85%] rounded-2xl rounded-br-sm bg-emerald-500/15 px-4 py-2.5 text-sm leading-relaxed text-emerald-50 border border-emerald-500/30 sm:max-w-[75%]">
+        <div
+          className={`rounded-2xl rounded-br-sm border border-emerald-500/30 bg-emerald-500/15 px-4 py-2.5 text-sm leading-relaxed text-emerald-50 ${
+            isEditing ? 'w-full max-w-[820px] sm:max-w-[80%]' : 'max-w-[85%] sm:max-w-[75%]'
+          }`}
+        >
           {message.attachments && message.attachments.length > 0 && (
             <div className="mb-2 flex flex-wrap gap-2">
-              {message.attachments.map((att) => (
-                <div
-                  key={att.id}
-                  className="overflow-hidden rounded-lg border border-emerald-500/30 bg-[#0A0F16] p-1.5"
-                >
-                  {att.url ? (
-                    att.kind === 'video' ? (
-                      <video
-                        src={att.url}
-                        controls
-                        playsInline
-                        muted
-                        className="h-28 max-w-[210px] rounded object-cover"
-                      />
+              {message.attachments.map((att) => {
+                const attFilename = buildTimestampedFilename(
+                  att.kind === 'video' ? 'video' : 'image',
+                  extensionFromMimeType(att.mimeType, att.kind === 'video' ? 'webm' : 'png'),
+                  att.name
+                );
+                return (
+                  <div
+                    key={att.id}
+                    className="overflow-hidden rounded-lg border border-emerald-500/30 bg-[#0A0F16] p-1.5"
+                  >
+                    {att.url ? (
+                      att.kind === 'video' ? (
+                        <video
+                          src={att.url}
+                          controls
+                          playsInline
+                          muted
+                          className="h-28 max-w-[210px] rounded object-cover"
+                        />
+                      ) : (
+                        <img
+                          src={att.url}
+                          alt={att.name}
+                          onClick={() =>
+                            openMedia({
+                              kind: 'image',
+                              url: att.url!,
+                              title: att.name,
+                              filename: attFilename,
+                              mimeType: att.mimeType,
+                            })
+                          }
+                          title="Click to view full-screen"
+                          className="h-28 max-w-[210px] cursor-zoom-in rounded object-cover"
+                        />
+                      )
                     ) : (
-                      <img
-                        src={att.url}
-                        alt={att.name}
-                        className="h-28 max-w-[210px] rounded object-cover"
-                      />
-                    )
-                  ) : (
-                    <div className="flex h-16 w-28 items-center justify-center rounded bg-[#121B26] px-2 text-center text-[10px] text-slate-400">
+                      <div className="flex h-16 w-28 items-center justify-center rounded bg-[#121B26] px-2 text-center text-[10px] text-slate-400">
+                        {att.name}
+                      </div>
+                    )}
+                    <p className="mt-1 max-w-[210px] truncate text-[10px] font-medium text-emerald-200/90">
                       {att.name}
-                    </div>
-                  )}
-                  <p className="mt-1 max-w-[210px] truncate text-[10px] font-medium text-emerald-200/90">
-                    {att.name}
-                  </p>
-                  {att.note && (
-                    <p className="max-w-[210px] text-[10px] leading-snug text-amber-300">
-                      “{att.note}”
                     </p>
-                  )}
-                </div>
-              ))}
+                    {att.note && (
+                      <p className="max-w-[210px] text-[10px] leading-snug text-amber-300">
+                        “{att.note}”
+                      </p>
+                    )}
+                    {att.url && (
+                      <div className="mt-1.5 flex gap-1">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            openMedia({
+                              kind: att.kind === 'video' ? 'video' : 'image',
+                              url: att.url!,
+                              title: att.name,
+                              filename: attFilename,
+                              mimeType: att.mimeType,
+                            })
+                          }
+                          className="inline-flex flex-1 items-center justify-center gap-1 rounded border border-[#2A3B50] bg-[#121B26] px-1.5 py-0.5 text-[10px] font-medium text-slate-200 hover:border-emerald-500/60 hover:text-emerald-300"
+                        >
+                          <Maximize2 className="h-2.5 w-2.5" />
+                          {att.kind === 'video' ? 'Expand' : 'Preview'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void triggerDownload(att.url!, attFilename, att.mimeType)}
+                          className="inline-flex flex-1 items-center justify-center gap-1 rounded border border-emerald-500/40 bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-200 hover:bg-emerald-500/25"
+                        >
+                          <Download className="h-2.5 w-2.5" />
+                          Download
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
             </div>
           )}
-          {message.text && <p className="whitespace-pre-wrap">{message.text}</p>}
-          <div className="mt-1 flex items-center justify-end gap-2 text-[10px] text-emerald-300/80">
-            {message.niche && <span>{message.niche}</span>}
-            {message.aspectRatio && (
-              <>
-                <span aria-hidden="true">·</span>
-                <span className="font-mono">{message.aspectRatio}</span>
-              </>
-            )}
-          </div>
+
+          {isEditing ? (
+            <div className="space-y-2">
+              <textarea
+                ref={editTextareaRef}
+                value={draftText}
+                onChange={(e) => setDraftText(e.target.value)}
+                onKeyDown={handleEditKeyDown}
+                rows={Math.min(8, Math.max(2, draftText.split('\n').length))}
+                placeholder={hasAttachments ? 'Add a note about your attachment...' : 'Edit your message...'}
+                aria-label="Edit message text"
+                className="w-full resize-y rounded-xl border border-emerald-500/45 bg-[#0A0F16] px-3 py-2 text-sm leading-relaxed text-slate-100 placeholder:text-slate-500 focus:border-emerald-400 focus:outline-none"
+              />
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[10px] text-emerald-200/70">
+                  {hasAttachments
+                    ? 'Attached media will be kept · Replaces replies below'
+                    : 'Replaces replies below'}
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsEditing(false);
+                      setDraftText(message.text);
+                    }}
+                    className="inline-flex items-center gap-1 rounded-lg border border-[#2A3B50] bg-[#0B1117] px-2.5 py-1.5 text-[11px] font-medium text-slate-300 transition-colors hover:border-slate-500 hover:text-white"
+                  >
+                    <X className="h-3 w-3" />
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!canSave}
+                    onClick={handleSubmitEdit}
+                    className="inline-flex items-center gap-1 rounded-lg bg-emerald-500 px-3 py-1.5 text-[11px] font-semibold text-slate-950 transition-colors hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    <Check className="h-3 w-3" />
+                    Save & Resend
+                  </button>
+                </div>
+              </div>
+            </div>
+          ) : (
+            <>
+              {message.text && <p className="whitespace-pre-wrap">{message.text}</p>}
+              <div className="mt-1.5 flex items-center justify-end gap-2 text-[10px] text-emerald-300/80">
+                {message.niche && <span>{message.niche}</span>}
+                {message.aspectRatio && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="font-mono">{message.aspectRatio}</span>
+                  </>
+                )}
+                {onEditAndResend && (
+                  <button
+                    type="button"
+                    disabled={isSending}
+                    onClick={() => setIsEditing(true)}
+                    title="Edit and resend this message"
+                    aria-label="Edit message"
+                    className="ml-1 inline-flex items-center gap-1 rounded-md border border-emerald-500/30 bg-[#0A0F16]/60 px-2 py-0.5 text-[10px] font-medium text-emerald-200 transition-colors hover:border-emerald-400/70 hover:bg-emerald-500/20 hover:text-white disabled:cursor-not-allowed disabled:opacity-45"
+                  >
+                    <Pencil className="h-2.5 w-2.5" />
+                    Edit
+                  </button>
+                )}
+              </div>
+            </>
+          )}
         </div>
       </div>
     );
@@ -655,35 +1000,63 @@ export function ChatMessageBubble({
   return (
     <div className="flex justify-start">
       <div className="w-full max-w-[820px] rounded-2xl rounded-bl-sm border border-[#223041] bg-[#121B26] px-4 py-3.5 sm:px-5 sm:py-4">
-        {/* Quiet top label */}
-        <div className="mb-2 flex items-center justify-between gap-2 text-[11px] text-slate-400">
+        {/* Quiet top label + Read Aloud */}
+        <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
           <span className="font-display text-sm font-bold tracking-wide text-emerald-400">
             TrendPulse
           </span>
-          {message.mode === 'trend' && message.offlineTrendMode ? (
-            <span className="inline-flex items-center gap-1 rounded border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-[10px] font-medium text-amber-300">
-              <WifiOff className="h-3 w-3" />
-              Offline Trend Mode
-            </span>
-          ) : (
-            <span className="font-mono text-[10px] text-slate-500">
-              {message.mode === 'trend'
-                ? 'Live Google Search'
-                : message.mode === 'skit'
-                ? 'Multi-Scene Skit'
-                : message.mode === 'image' || message.mode === 'video'
-                ? 'Scene Media Card'
-                : 'Chat'}
-            </span>
-          )}
+          <div className="flex flex-wrap items-center gap-2">
+            {!message.error && message.text && (
+              <ReadAloudControls
+                id={message.id}
+                text={message.text}
+                readAloud={readAloud}
+                compact
+              />
+            )}
+            {message.mode === 'trend' && message.offlineTrendMode ? (
+              <span
+                title={message.fallbackReason}
+                className="inline-flex items-center gap-1 rounded border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-[10px] font-medium text-amber-300"
+              >
+                <WifiOff className="h-3 w-3" />
+                Offline Trend Mode
+              </span>
+            ) : (
+              <span title={message.fallbackReason} className="font-mono text-[10px] text-slate-500">
+                {message.error
+                  ? 'Interrupted'
+                  : message.mode === 'trend'
+                  ? message.searchProvider === 'google_news_rss'
+                    ? 'Live News RSS'
+                    : 'Live Google Search'
+                  : message.mode === 'skit'
+                  ? 'Multi-Scene Skit'
+                  : message.mode === 'image' || message.mode === 'video'
+                  ? 'Scene Media Card'
+                  : 'Chat'}
+              </span>
+            )}
+          </div>
         </div>
 
         {message.error ? (
           <div
             role="alert"
-            className="rounded-lg border border-red-500/40 bg-red-950/35 px-3.5 py-2.5 text-xs leading-relaxed text-red-200"
+            className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-red-500/40 bg-red-950/35 px-3.5 py-2.5 text-xs leading-relaxed text-red-200"
           >
-            {message.error}
+            <span className="min-w-0 flex-1">{message.error}</span>
+            {canRedo && onRedo && (
+              <button
+                type="button"
+                disabled={isSending}
+                onClick={() => onRedo(message.id)}
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-md border border-red-400/50 bg-red-500/20 px-3 py-1.5 text-[11px] font-semibold text-red-100 transition-colors hover:bg-red-500/35 hover:text-white disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                <RotateCcw className="h-3 w-3" />
+                Retry / Redo
+              </button>
+            )}
           </div>
         ) : (
           <SafeFormattedText text={message.text} />
@@ -765,6 +1138,7 @@ export function ChatMessageBubble({
             onRemoveMedia={onRemoveMedia}
             onRenderCodeFallback={onRenderCodeFallback}
             onOpenRawCodeModal={onOpenRawCodeModal}
+            readAloud={readAloud}
           />
         )}
 
@@ -821,6 +1195,22 @@ export function ChatMessageBubble({
             <FreeGeneratorsRow />
 
             <InlineReelPlayer skit={message.skit} />
+          </div>
+        )}
+
+        {/* Bottom action row: in-place Redo / Regenerate */}
+        {!message.error && canRedo && onRedo && (
+          <div className="mt-3 flex items-center justify-between gap-2 border-t border-[#1E2C3C] pt-2.5">
+            <button
+              type="button"
+              disabled={isSending}
+              onClick={() => onRedo(message.id)}
+              title="Regenerate this reply in place (no duplicate messages)"
+              className="inline-flex items-center gap-1.5 rounded-md border border-[#263649] bg-[#0B1117] px-2.5 py-1 text-[11px] font-medium text-slate-300 transition-colors hover:border-emerald-500/60 hover:text-emerald-300 disabled:cursor-not-allowed disabled:opacity-45"
+            >
+              <RotateCcw className="h-3 w-3 text-emerald-400" />
+              Redo
+            </button>
           </div>
         )}
       </div>

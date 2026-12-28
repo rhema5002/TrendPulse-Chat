@@ -140,6 +140,8 @@ export interface ChatMessage {
   attachments?: ChatAttachment[];
   sources?: GroundedSource[];
   offlineTrendMode?: boolean;
+  searchProvider?: 'google_search' | 'google_news_rss' | 'offline';
+  fallbackReason?: string;
   concepts?: TrendConcept[];
   promptCard?: PromptCardData;
   skit?: SkitData;
