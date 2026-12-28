@@ -1,0 +1,6 @@
+{
+  "name": "BanterCut AI Studio",
+  "description": "Vertical-first (9:16) football banter skit generator, copyright-safe visual prompt translator, voiceover studio, and mobile reel previewer powered by Gemini.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

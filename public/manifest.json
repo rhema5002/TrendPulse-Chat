@@ -1,0 +1,39 @@
+{
+  "id": "/",
+  "name": "TrendPulse Chat",
+  "short_name": "TrendPulse",
+  "description": "Live trend radar, copyright-safe 9:16 Scene Media Cards, sandboxed code-to-video rendering, and Gemini voiceovers.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#0A0F16",
+  "theme_color": "#0A0F16",
+  "categories": ["entertainment", "productivity", "social"],
+  "icons": [
+    {
+      "src": "/pwa-192x192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-maskable-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    },
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}
