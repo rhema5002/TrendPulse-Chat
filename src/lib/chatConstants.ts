@@ -53,6 +53,57 @@ export const SLASH_COMMANDS: Array<{
   },
 ];
 
+export type SlashAutocompleteId = '/trend' | '/image' | '/video' | '/skit' | '/code' | '/trim';
+
+export const AUTOCOMPLETE_SLASH_COMMANDS: Array<{
+  command: SlashAutocompleteId;
+  label: string;
+  description: string;
+  template?: string;
+  action: 'insert' | 'code_modal' | 'trim_panel';
+}> = [
+  {
+    command: '/trend',
+    label: 'Live Trends',
+    description: 'Live Google Search & News RSS trends',
+    template: '/trend ',
+    action: 'insert',
+  },
+  {
+    command: '/image',
+    label: 'Scene Visual',
+    description: 'Scene visual card + auto-render',
+    template: '/image ',
+    action: 'insert',
+  },
+  {
+    command: '/video',
+    label: 'Auto Video',
+    description: 'Auto-render full playable .webm video reel',
+    template: '/video ',
+    action: 'insert',
+  },
+  {
+    command: '/skit',
+    label: 'Multi-Scene Skit',
+    description: 'Multi-scene skit + auto-render .webm reel',
+    template: '/skit ',
+    action: 'insert',
+  },
+  {
+    command: '/code',
+    label: 'Paste Raw Code',
+    description: 'Open raw SVG/Canvas/HTML code renderer',
+    action: 'code_modal',
+  },
+  {
+    command: '/trim',
+    label: 'Format & Niche',
+    description: 'Switch 9:16, 16:9, 1:1 or topic niche',
+    action: 'trim_panel',
+  },
+];
+
 export const TRENDING_QUICK_PICKS: TrendingQuickPick[] = [
   {
     id: 'football',

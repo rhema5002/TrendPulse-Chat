@@ -117,6 +117,24 @@ export interface SkitData {
   scenes: SkitScene[];
 }
 
+export type AutoRenderVideoPhase =
+  | 'rendering_scenes'
+  | 'voicing'
+  | 'building_video'
+  | 'done'
+  | 'error';
+
+export interface AutoRenderVideoState {
+  phase: AutoRenderVideoPhase;
+  label: string;
+  progress: number;
+  videoUrl?: string;
+  videoFilename?: string;
+  videoMimeType?: string;
+  usedBrowserVoiceFallback?: boolean;
+  error?: string;
+}
+
 export interface ChatAttachment {
   id: string;
   kind: 'image' | 'video';
@@ -145,6 +163,7 @@ export interface ChatMessage {
   concepts?: TrendConcept[];
   promptCard?: PromptCardData;
   skit?: SkitData;
+  autoVideo?: AutoRenderVideoState;
   error?: string;
 }
 

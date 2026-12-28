@@ -4,6 +4,7 @@ import {
   Copy,
   Download,
   ExternalLink,
+  Film,
   Image as ImageIcon,
   Loader2,
   Maximize2,
@@ -125,10 +126,12 @@ function CopyButton({
   text,
   label,
   variant = 'emerald',
+  className = '',
 }: {
   text: string;
   label: string;
   variant?: 'emerald' | 'amber' | 'subtle';
+  className?: string;
 }) {
   const [copied, setCopied] = useState(false);
 
@@ -160,10 +163,10 @@ function CopyButton({
     <button
       type="button"
       onClick={handleCopy}
-      className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-[11px] font-semibold transition-colors whitespace-nowrap ${styles}`}
+      className={`inline-flex items-center justify-center gap-1.5 rounded-md border px-2.5 py-1.5 text-[11px] font-semibold transition-colors whitespace-nowrap ${styles} ${className}`}
     >
-      {copied ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
-      {copied ? 'Copied' : label}
+      {copied ? <Check className="h-3 w-3 shrink-0" /> : <Copy className="h-3 w-3 shrink-0" />}
+      <span className="truncate">{copied ? 'Copied' : label}</span>
     </button>
   );
 }
@@ -245,6 +248,158 @@ function VoiceoverAudioBar({
         <Download className="h-3 w-3 text-emerald-400" />
         .{ext}
       </button>
+    </div>
+  );
+}
+
+function AutoVideoPlayerCard({
+  message,
+  canRedo,
+  isSending,
+  onRedo,
+  readAloud,
+}: {
+  message: ChatMessage;
+  canRedo?: boolean;
+  isSending?: boolean;
+  onRedo?: (messageId: string) => void;
+  readAloud?: SpeechSynthesisController;
+}) {
+  const { openMedia, triggerDownload } = useMediaLightbox();
+  const auto = message.autoVideo;
+  if (!auto) return null;
+
+  const isBusy =
+    auto.phase === 'rendering_scenes' ||
+    auto.phase === 'voicing' ||
+    auto.phase === 'building_video';
+  const title = message.skit?.title || message.promptCard?.title || 'TrendPulse Video';
+  const filename =
+    auto.videoFilename || buildTimestampedFilename('video', 'webm', title);
+  const spokenText = message.skit
+    ? message.skit.scenes.map((s) => `${s.speakerName}: ${s.dialogue}`).join('. ')
+    : message.promptCard?.dialogue || message.promptCard?.displayCaption || '';
+
+  return (
+    <div className="mt-3 rounded-xl border border-emerald-500/35 bg-[#0A1118] p-3">
+      {isBusy && (
+        <div className="space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-2 rounded-full border border-emerald-500/40 bg-emerald-500/10 px-3 py-1 text-[11px] font-semibold text-emerald-300">
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              {auto.label}
+            </span>
+            <span className="font-mono text-[11px] font-semibold text-slate-300 tabular-nums">
+              {Math.round(auto.progress)}%
+            </span>
+          </div>
+          <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#16212E]">
+            <div
+              className="h-full bg-emerald-400 transition-[width] duration-200"
+              style={{ width: `${Math.min(100, Math.max(4, auto.progress))}%` }}
+            />
+          </div>
+        </div>
+      )}
+
+      {auto.phase === 'done' && auto.videoUrl && (
+        <div className="space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex min-w-0 items-center gap-2">
+              <Film className="h-4 w-4 shrink-0 text-emerald-400" />
+              <div className="min-w-0">
+                <p className="truncate text-xs font-semibold text-white">
+                  Auto-Rendered Video Ready
+                </p>
+                <p className="truncate font-mono text-[10px] text-slate-400">
+                  {filename}
+                </p>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() =>
+                  openMedia({
+                    kind: 'video',
+                    url: auto.videoUrl!,
+                    title,
+                    filename,
+                    mimeType: auto.videoMimeType || 'video/webm',
+                  })
+                }
+                className="inline-flex items-center gap-1 rounded-md border border-[#2A3B50] bg-[#101720] px-2.5 py-1.5 text-[11px] font-medium text-slate-200 hover:border-emerald-500/60 hover:text-emerald-300"
+              >
+                <Maximize2 className="h-3 w-3" />
+                Expand
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  void triggerDownload(
+                    auto.videoUrl!,
+                    filename,
+                    auto.videoMimeType || 'video/webm'
+                  )
+                }
+                className="inline-flex items-center gap-1 rounded-md bg-emerald-500 px-2.5 py-1.5 text-[11px] font-semibold text-slate-950 hover:bg-emerald-400"
+              >
+                <Download className="h-3 w-3" />
+                Download Video
+              </button>
+              {canRedo && onRedo && (
+                <button
+                  type="button"
+                  disabled={isSending}
+                  onClick={() => onRedo(message.id)}
+                  className="inline-flex items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-[11px] font-semibold text-amber-200 hover:bg-amber-500/20 disabled:opacity-45"
+                >
+                  <RotateCcw className="h-3 w-3" />
+                  Re-tweak / Redo
+                </button>
+              )}
+            </div>
+          </div>
+
+          <video
+            src={auto.videoUrl}
+            controls
+            playsInline
+            className="mx-auto max-h-[420px] w-full rounded-lg border border-[#1E2C3C] bg-black object-contain"
+          />
+
+          {auto.usedBrowserVoiceFallback && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-200">
+              <span>Server TTS unavailable — rendered with timed beat so it never blocks.</span>
+              {spokenText && (
+                <ReadAloudControls
+                  id={`auto-vo-${message.id}`}
+                  text={spokenText}
+                  readAloud={readAloud}
+                  compact
+                />
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      {auto.phase === 'error' && (
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-amber-200">
+          <span>{auto.error || 'Auto-video rendering was skipped on this browser.'}</span>
+          {canRedo && onRedo && (
+            <button
+              type="button"
+              disabled={isSending}
+              onClick={() => onRedo(message.id)}
+              className="inline-flex items-center gap-1 rounded-md border border-amber-500/45 bg-amber-500/15 px-2.5 py-1 text-[11px] font-semibold text-amber-100 hover:bg-amber-500/25 disabled:opacity-45"
+            >
+              <RotateCcw className="h-3 w-3" />
+              Re-tweak / Redo
+            </button>
+          )}
+        </div>
+      )}
     </div>
   );
 }
@@ -639,6 +794,188 @@ function SinglePromptCard({
   );
 }
 
+function CompactSceneMediaStrip({
+  media,
+  title,
+  onUpload,
+  onRemove,
+}: {
+  media?: MediaSlotState;
+  title: string;
+  onUpload: (file: File) => void;
+  onRemove: () => void;
+}) {
+  const inputRef = useRef<HTMLInputElement>(null);
+  const [dragging, setDragging] = useState(false);
+  const { openMedia, triggerDownload } = useMediaLightbox();
+
+  const isVideo = media?.kind === 'video';
+  const filename = media
+    ? buildTimestampedFilename(
+        isVideo ? 'video' : 'image',
+        extensionFromMimeType(media.mimeType, isVideo ? 'webm' : 'png'),
+        title || media.name
+      )
+    : '';
+
+  const handlePreview = () => {
+    if (!media?.url) return;
+    openMedia({
+      kind: isVideo ? 'video' : 'image',
+      url: media.url,
+      title: media.name || title,
+      filename,
+      mimeType: media.mimeType,
+      svgSource: media.codeFormat === 'svg' ? media.sourceCode : undefined,
+    });
+  };
+
+  const handleDownload = () => {
+    if (!media?.url) return;
+    void triggerDownload(media.url, filename, media.mimeType);
+  };
+
+  return (
+    <div
+      onDragOver={(e) => {
+        e.preventDefault();
+        setDragging(true);
+      }}
+      onDragLeave={() => setDragging(false)}
+      onDrop={(e) => {
+        e.preventDefault();
+        setDragging(false);
+        const f = e.dataTransfer.files?.[0];
+        if (f && (f.type.startsWith('video/') || f.type.startsWith('image/'))) onUpload(f);
+      }}
+      onClick={() => !media?.url && inputRef.current?.click()}
+      className={`rounded-lg border transition-colors ${
+        dragging
+          ? 'border-emerald-400 bg-emerald-500/10'
+          : media?.url
+          ? 'border-[#243447] bg-[#101720] p-1.5'
+          : 'cursor-pointer border-dashed border-[#31465E] bg-[#0F1620] px-2.5 py-2 hover:border-emerald-500/60'
+      }`}
+    >
+      {media?.url ? (
+        <div className="flex flex-wrap items-center gap-2">
+          {/* Compact clickable thumbnail */}
+          {isVideo ? (
+            <video
+              src={media.url}
+              controls
+              playsInline
+              muted
+              className="h-12 w-20 shrink-0 rounded bg-black object-cover"
+            />
+          ) : (
+            <img
+              src={media.url}
+              alt={media.name || title}
+              referrerPolicy="no-referrer"
+              onClick={(e) => {
+                e.stopPropagation();
+                handlePreview();
+              }}
+              title="Tap to view full-screen"
+              className="h-12 w-12 shrink-0 cursor-zoom-in rounded border border-[#2B3D52] bg-black object-cover"
+            />
+          )}
+
+          {/* Meta + compact per-scene Preview / Download actions */}
+          <div className="flex min-w-0 flex-1 flex-wrap items-center justify-between gap-1.5">
+            <div className="min-w-0">
+              <p className="max-w-[160px] truncate text-[11px] font-medium text-slate-200 sm:max-w-[220px]">
+                {media.name || (isVideo ? 'Scene clip' : 'Scene image')}
+              </p>
+              {media.renderSource === 'code_fallback' && (
+                <span className="inline-flex items-center gap-1 text-[10px] text-amber-300">
+                  <Code2 className="h-2.5 w-2.5 shrink-0" />
+                  Code Fallback
+                </span>
+              )}
+              {media.renderSource === 'raw_code' && (
+                <span className="inline-flex items-center gap-1 text-[10px] text-emerald-300">
+                  <Code2 className="h-2.5 w-2.5 shrink-0" />
+                  Raw Code
+                </span>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1">
+              <button
+                type="button"
+                onClick={handlePreview}
+                title={isVideo ? 'Preview video full-screen' : 'Preview image full-screen'}
+                className="inline-flex items-center gap-1 rounded border border-[#2A3B50] bg-[#0B1117] px-2 py-1 text-[10px] font-medium text-slate-200 transition-colors hover:border-emerald-500/60 hover:text-emerald-300 whitespace-nowrap"
+              >
+                <Maximize2 className="h-2.5 w-2.5 shrink-0" />
+                Preview
+              </button>
+              <button
+                type="button"
+                onClick={handleDownload}
+                title={isVideo ? 'Download video' : 'Download image'}
+                className="inline-flex items-center gap-1 rounded border border-emerald-500/40 bg-emerald-500/15 px-2 py-1 text-[10px] font-semibold text-emerald-200 transition-colors hover:bg-emerald-500/25 whitespace-nowrap"
+              >
+                <Download className="h-2.5 w-2.5 shrink-0" />
+                {isVideo ? 'Download Video' : 'Download Image'}
+              </button>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  inputRef.current?.click();
+                }}
+                title="Replace media"
+                aria-label="Replace scene media"
+                className="rounded border border-[#2A3B50] bg-[#0B1117] p-1 text-slate-300 hover:border-emerald-500/60 hover:text-emerald-300"
+              >
+                <Upload className="h-3 w-3" />
+              </button>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onRemove();
+                }}
+                title="Remove media"
+                aria-label="Remove scene media"
+                className="rounded border border-[#2A3B50] bg-[#0B1117] p-1 text-slate-400 hover:border-red-500/60 hover:text-red-300"
+              >
+                <Trash2 className="h-3 w-3" />
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : (
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex min-w-0 items-center gap-2">
+            <span className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-emerald-500/15 text-emerald-400">
+              <Upload className="h-3.5 w-3.5" />
+            </span>
+            <span className="truncate text-[11px] font-semibold text-slate-200">
+              Upload Image / Clip
+            </span>
+          </div>
+          <span className="shrink-0 font-mono text-[10px] text-slate-500">MP4 · PNG · SVG</span>
+        </div>
+      )}
+
+      <input
+        ref={inputRef}
+        type="file"
+        accept="video/mp4,video/webm,video/quicktime,image/png,image/jpeg,image/webp,image/svg+xml"
+        onChange={(e) => {
+          if (e.target.files?.[0]) onUpload(e.target.files[0]);
+          e.target.value = '';
+        }}
+        className="hidden"
+      />
+    </div>
+  );
+}
+
 function SkitSceneRow({
   scene,
   aspectRatio,
@@ -656,121 +993,135 @@ function SkitSceneRow({
   onUploadMedia: ChatMessageBubbleProps['onUploadMedia'];
   onRemoveMedia: ChatMessageBubbleProps['onRemoveMedia'];
 }) {
+  const isSecondaryScene = scene.sceneNumber > 1;
+
   return (
-    <div className="rounded-xl border border-[#223041] bg-[#0B1117] p-3.5">
-      <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-[#1A2635]">
-        <div className="flex items-center gap-2">
-          <span className="font-mono text-xs font-semibold text-emerald-400 tabular-nums">
+    <div className="rounded-xl border border-[#223041] bg-[#0B1117] p-2.5 sm:p-3">
+      {/* Compact Header */}
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex min-w-0 items-center gap-1.5">
+          <span className="shrink-0 font-mono text-xs font-semibold text-emerald-400 tabular-nums">
             0{scene.sceneNumber}
           </span>
-          <h5 className="font-display text-lg font-bold tracking-wide text-white">
+          <h5 className="truncate font-display text-base font-bold tracking-wide text-white sm:text-lg">
             {scene.title}
           </h5>
-          <span className="font-mono text-[11px] text-slate-500 tabular-nums">
-            {scene.durationSeconds}s
-          </span>
         </div>
-        <div className="flex flex-wrap items-center gap-1.5">
-          <CopyButton
-            text={`${scene.safeImagePrompt}\n\nAspect Ratio: ${aspectRatio}`}
-            label="Copy Image Prompt"
-            variant="subtle"
-          />
-          <CopyButton
-            text={`${scene.safeVideoPrompt}\n\nCamera: ${scene.cameraDirection}\nAspect Ratio: ${aspectRatio}`}
-            label="Copy Video Prompt"
-            variant="amber"
-          />
-        </div>
+        <span className="shrink-0 font-mono text-[10px] text-slate-500 tabular-nums">
+          {scene.durationSeconds}s
+        </span>
       </div>
 
-      <div className="mt-3 flex flex-col gap-3 sm:flex-row">
-        <MediaUploadSlot
+      {/* Side-by-side Prompt Copy buttons on ONE row */}
+      <div className="mt-2 grid grid-cols-2 gap-1.5">
+        <CopyButton
+          text={`${scene.safeImagePrompt}\n\nAspect Ratio: ${aspectRatio}`}
+          label="Copy Image Prompt"
+          variant="subtle"
+          className="w-full px-2 py-1 text-[10px] sm:text-[11px]"
+        />
+        <CopyButton
+          text={`${scene.safeVideoPrompt}\n\nCamera: ${scene.cameraDirection}\nAspect Ratio: ${aspectRatio}`}
+          label="Copy Video Prompt"
+          variant="amber"
+          className="w-full px-2 py-1 text-[10px] sm:text-[11px]"
+        />
+      </div>
+
+      {/* Compact Horizontal Upload / Preview / Download Strip */}
+      <div className="mt-2">
+        <CompactSceneMediaStrip
           media={scene.media}
           title={`scene-${scene.sceneNumber}-${scene.title}`}
-          aspectRatio={aspectRatio}
           onUpload={(f) => onUploadMedia(messageId, f, scene.id)}
           onRemove={() => onRemoveMedia(messageId, scene.id)}
         />
-
-        <div className="flex min-w-0 flex-1 flex-col gap-2">
-          <p className="text-xs font-semibold text-amber-300">{scene.hookCaption}</p>
-          <p className="text-xs leading-relaxed text-slate-200">
-            <span className="font-semibold text-emerald-300">{scene.speakerName}:</span> “{scene.dialogue}”
-          </p>
-
-          <p className="rounded-md bg-[#101720] px-2.5 py-2 font-mono text-[11px] leading-relaxed text-slate-300">
-            {scene.safeVideoPrompt}
-          </p>
-
-          {scene.sfxCues?.length > 0 && (
-            <div className="flex flex-wrap items-center gap-2 text-[11px]">
-              <Volume2 className="h-3.5 w-3.5 text-emerald-400" />
-              {scene.sfxCues.map((cue) => (
-                <button
-                  key={cue.id}
-                  type="button"
-                  onClick={() => playSfxNow(cue.type, cue.volume)}
-                  className="inline-flex items-center gap-1 rounded bg-[#141E2B] px-2 py-0.5 text-slate-300 transition-colors hover:text-emerald-300"
-                >
-                  <Play className="h-2.5 w-2.5" />
-                  {cue.label} · {cue.beat}
-                </button>
-              ))}
-            </div>
-          )}
-
-          <div className="flex flex-wrap items-center gap-2 pt-1">
-            <select
-              aria-label={`Voice preset scene ${scene.sceneNumber}`}
-              value={scene.voicePreset}
-              onChange={(e) =>
-                onChangeVoicePreset(messageId, e.target.value as VoicePresetId, scene.id)
-              }
-              className="rounded-md border border-[#263649] bg-[#101720] px-2 py-1.5 text-[11px] text-slate-100 focus:border-emerald-500 focus:outline-none"
-            >
-              {VOICE_PRESETS.map((v) => (
-                <option key={v.id} value={v.id}>
-                  {v.label}
-                </option>
-              ))}
-            </select>
-            <button
-              type="button"
-              disabled={scene.voiceover?.loading}
-              onClick={() =>
-                onGenerateVoiceover({
-                  messageId,
-                  sceneId: scene.id,
-                  dialogue: scene.dialogue,
-                  speakerName: scene.speakerName,
-                  voicePreset: scene.voicePreset,
-                })
-              }
-              className="inline-flex items-center gap-1.5 rounded-md bg-emerald-500 px-2.5 py-1.5 text-[11px] font-semibold text-slate-950 hover:bg-emerald-400 disabled:opacity-50"
-            >
-              {scene.voiceover?.loading ? (
-                <Loader2 className="h-3 w-3 animate-spin" />
-              ) : (
-                <Mic className="h-3 w-3" />
-              )}
-              {scene.voiceover?.url ? 'Re-voice' : 'Voiceover'}
-            </button>
-          </div>
-
-          {scene.voiceover?.error && (
-            <p className="text-[11px] text-red-300">{scene.voiceover.error}</p>
-          )}
-          {scene.voiceover?.url && (
-            <VoiceoverAudioBar
-              url={scene.voiceover.url}
-              base64={scene.voiceover.base64}
-              mimeType={scene.voiceover.mimeType}
-              label={`scene-${scene.sceneNumber}-${scene.title}`}
-            />
-          )}
-        </div>
       </div>
+
+      {/* Tight Hook & Dialogue */}
+      <div className="mt-2 space-y-1">
+        <p className="text-[11px] font-semibold leading-snug text-amber-300">{scene.hookCaption}</p>
+        <p className="text-xs leading-snug text-slate-200">
+          <span className="font-semibold text-emerald-300">{scene.speakerName}:</span> “{scene.dialogue}”
+        </p>
+      </div>
+
+      {/* Tight single row: SFX cue(s) + Voice preset + Voiceover button */}
+      <div className="mt-2 flex flex-wrap items-center gap-1.5">
+        {scene.sfxCues?.map((cue) => (
+          <button
+            key={cue.id}
+            type="button"
+            onClick={() => playSfxNow(cue.type, cue.volume)}
+            title={`Play SFX (${cue.beat})`}
+            className="inline-flex items-center gap-1 rounded-md border border-[#243447] bg-[#141E2B] px-2 py-1 text-[10px] font-medium text-slate-200 transition-colors hover:border-emerald-500/50 hover:text-emerald-300 whitespace-nowrap"
+          >
+            <Volume2 className="h-2.5 w-2.5 text-emerald-400" />
+            <span className="max-w-[96px] truncate">{cue.label}</span>
+          </button>
+        ))}
+
+        <select
+          aria-label={`Voice preset scene ${scene.sceneNumber}`}
+          value={scene.voicePreset}
+          onChange={(e) =>
+            onChangeVoicePreset(messageId, e.target.value as VoicePresetId, scene.id)
+          }
+          className="min-w-0 flex-1 rounded-md border border-[#263649] bg-[#101720] px-2 py-1 text-[11px] text-slate-100 focus:border-emerald-500 focus:outline-none sm:flex-none"
+        >
+          {VOICE_PRESETS.map((v) => (
+            <option key={v.id} value={v.id}>
+              {v.label}
+            </option>
+          ))}
+        </select>
+
+        <button
+          type="button"
+          disabled={scene.voiceover?.loading}
+          onClick={() =>
+            onGenerateVoiceover({
+              messageId,
+              sceneId: scene.id,
+              dialogue: scene.dialogue,
+              speakerName: scene.speakerName,
+              voicePreset: scene.voicePreset,
+            })
+          }
+          className="inline-flex shrink-0 items-center gap-1 rounded-md bg-emerald-500 px-2.5 py-1 text-[11px] font-semibold text-slate-950 hover:bg-emerald-400 disabled:opacity-50 whitespace-nowrap"
+        >
+          {scene.voiceover?.loading ? (
+            <Loader2 className="h-3 w-3 animate-spin" />
+          ) : (
+            <Mic className="h-3 w-3" />
+          )}
+          {scene.voiceover?.url ? 'Re-voice' : 'Voiceover'}
+        </button>
+      </div>
+
+      {/* Collapsible prompt details (expanded on Scene 1, collapsed on secondary scenes) */}
+      <details className="mt-2 group" open={!isSecondaryScene}>
+        <summary className="cursor-pointer select-none text-[10px] font-medium text-slate-400 transition-colors hover:text-emerald-300">
+          Scene prompt & camera details
+        </summary>
+        <p className="mt-1 rounded-md bg-[#101720] px-2.5 py-1.5 font-mono text-[10px] leading-relaxed text-slate-300">
+          {scene.safeVideoPrompt}
+        </p>
+      </details>
+
+      {scene.voiceover?.error && (
+        <p className="mt-1.5 text-[11px] text-red-300">{scene.voiceover.error}</p>
+      )}
+      {scene.voiceover?.url && (
+        <div className="mt-1.5">
+          <VoiceoverAudioBar
+            url={scene.voiceover.url}
+            base64={scene.voiceover.base64}
+            mimeType={scene.voiceover.mimeType}
+            label={`scene-${scene.sceneNumber}-${scene.title}`}
+          />
+        </div>
+      )}
     </div>
   );
 }
@@ -1117,14 +1468,34 @@ export function ChatMessageBubble({
                     >
                       Write Skit
                     </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onQuickPrompt(`/video ${concept.title} — ${concept.angle}`)
+                      }
+                      className="inline-flex items-center gap-1 rounded-md border border-amber-500/50 bg-amber-500/15 px-2.5 py-1 text-[11px] font-semibold text-amber-200 hover:bg-amber-500/25"
+                    >
+                      <Film className="h-3 w-3" />
+                      Video
+                    </button>
                     <CopyButton text={concept.safeImagePrompt} label="Image" variant="subtle" />
-                    <CopyButton text={concept.safeVideoPrompt} label="Video" variant="subtle" />
                   </div>
                 </div>
               ))}
             </div>
             <FreeGeneratorsRow />
           </div>
+        )}
+
+        {/* Auto-Rendered Playable Video / Live Progress Pill */}
+        {message.autoVideo && (
+          <AutoVideoPlayerCard
+            message={message}
+            canRedo={canRedo}
+            isSending={isSending}
+            onRedo={onRedo}
+            readAloud={readAloud}
+          />
         )}
 
         {/* Single Prompt Card (/image or /video) */}

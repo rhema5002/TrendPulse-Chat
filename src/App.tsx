@@ -24,10 +24,17 @@ import {
 } from './components/RawCodeStudioModal';
 import { useSpeechRecognition, useSpeechSynthesis } from './lib/browserSpeech';
 import {
+  buildSkitFromPromptCard,
+  generateSceneVoiceoverSafe,
+  renderSceneVisualAsset,
+} from './lib/autoRenderPipeline';
+import {
   ASPECT_RATIO_OPTIONS,
+  AUTOCOMPLETE_SLASH_COMMANDS,
   NICHE_OPTIONS,
   SLASH_COMMANDS,
   TRENDING_QUICK_PICKS,
+  type SlashAutocompleteId,
 } from './lib/chatConstants';
 import {
   detectCodeFormat,
@@ -35,7 +42,7 @@ import {
   renderCodeToPng,
 } from './lib/codeRenderer';
 import { formatFileSize, prepareChatAttachment } from './lib/mediaAttachments';
-import { base64ToBlob } from './lib/reelExporter';
+import { base64ToBlob, exportSkitWebm } from './lib/reelExporter';
 import type {
   AspectRatio,
   ChatAttachment,
@@ -145,6 +152,9 @@ export default function App() {
 
   const [pendingAttachments, setPendingAttachments] = useState<ChatAttachment[]>([]);
   const [attachMenuOpen, setAttachMenuOpen] = useState(false);
+  const [slashDismissed, setSlashDismissed] = useState(false);
+  const [slashActiveIdx, setSlashActiveIdx] = useState(0);
+  const [slashTrimOpen, setSlashTrimOpen] = useState(false);
   const [attachBusy, setAttachBusy] = useState(false);
   const [attachError, setAttachError] = useState<string | null>(null);
   const [autoRead, setAutoRead] = useState(false);
@@ -166,6 +176,8 @@ export default function App() {
   const scrollEndRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const attachMenuRef = useRef<HTMLDivElement>(null);
+  const slashPopoverRef = useRef<HTMLDivElement>(null);
+  const composerPillRef = useRef<HTMLDivElement>(null);
   const imageInputRef = useRef<HTMLInputElement>(null);
   const videoInputRef = useRef<HTMLInputElement>(null);
   const objectUrlsRef = useRef<string[]>([]);
@@ -259,6 +271,46 @@ export default function App() {
       document.removeEventListener('keydown', handleEsc);
     };
   }, [attachMenuOpen]);
+
+  const slashQueryMatch = input.match(/^\/([^\s]*)$/);
+  const slashQuery = slashQueryMatch ? slashQueryMatch[1].toLowerCase() : '';
+  const filteredSlashCommands = slashQueryMatch
+    ? AUTOCOMPLETE_SLASH_COMMANDS.filter((cmd) => {
+        if (!slashQuery) return true;
+        return (
+          cmd.command.slice(1).toLowerCase().includes(slashQuery) ||
+          cmd.label.toLowerCase().includes(slashQuery) ||
+          cmd.description.toLowerCase().includes(slashQuery)
+        );
+      })
+    : [];
+  const slashMenuOpen =
+    Boolean(slashQueryMatch) && !slashDismissed && (filteredSlashCommands.length > 0 || slashTrimOpen);
+
+  useEffect(() => {
+    if (!slashMenuOpen) return;
+    const handlePointerDown = (e: MouseEvent) => {
+      const target = e.target as Node;
+      const inPopover = slashPopoverRef.current?.contains(target);
+      const inPill = composerPillRef.current?.contains(target);
+      if (!inPopover && !inPill) {
+        setSlashDismissed(true);
+        setSlashTrimOpen(false);
+      }
+    };
+    const handleEsc = (e: globalThis.KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setSlashDismissed(true);
+        setSlashTrimOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('keydown', handleEsc);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('keydown', handleEsc);
+    };
+  }, [slashMenuOpen]);
 
   const activeThread = threads.find((t) => t.id === activeThreadId) ?? null;
   const messages = activeThread?.messages ?? [];
@@ -529,11 +581,294 @@ export default function App() {
     }
   };
 
+  const runAutoRenderSkitVideo = async (
+    threadId: string,
+    msgId: string,
+    initialSkit: SkitData
+  ) => {
+    updateMessage(threadId, msgId, (msg) => ({
+      ...msg,
+      autoVideo: {
+        phase: 'rendering_scenes',
+        label: 'Rendering scenes...',
+        progress: 12,
+      },
+    }));
+
+    const scenesCopy = initialSkit.scenes.map((sc) => ({ ...sc }));
+
+    // 1. Render scene visuals in parallel (updating each thumbnail as soon as it finishes)
+    await Promise.all(
+      scenesCopy.map(async (sc, idx) => {
+        if (sc.media?.url) return;
+        try {
+          const asset = await renderSceneVisualAsset({
+            title: sc.title,
+            caption: sc.hookCaption || sc.dialogue,
+            safePrompt: sc.safeImagePrompt || sc.safeVideoPrompt,
+            aspectRatio: initialSkit.aspectRatio,
+          });
+          if (asset.media.url) objectUrlsRef.current.push(asset.media.url);
+          scenesCopy[idx] = { ...scenesCopy[idx], media: asset.media };
+          updateMessage(threadId, msgId, (msg) =>
+            msg.skit
+              ? {
+                  ...msg,
+                  skit: {
+                    ...msg.skit,
+                    scenes: msg.skit.scenes.map((item) =>
+                      item.id === sc.id ? { ...item, media: asset.media } : item
+                    ),
+                  },
+                }
+              : msg
+          );
+        } catch {
+          // Non-fatal: reel exporter falls back to studio backdrop
+        }
+      })
+    );
+
+    // 2. Generate voiceover audio (non-blocking fallback to silent timed beat)
+    updateMessage(threadId, msgId, (msg) => ({
+      ...msg,
+      autoVideo: {
+        phase: 'voicing',
+        label: 'Voicing scenes...',
+        progress: 45,
+      },
+    }));
+
+    let anyVoiceFallback = false;
+    await Promise.all(
+      scenesCopy.map(async (sc, idx) => {
+        if (sc.voiceover?.url) return;
+        const vo = await generateSceneVoiceoverSafe({
+          dialogue: sc.dialogue,
+          speakerName: sc.speakerName,
+          voicePreset: sc.voicePreset,
+        });
+        if (!vo) {
+          anyVoiceFallback = true;
+          return;
+        }
+        if (vo.url) objectUrlsRef.current.push(vo.url);
+        scenesCopy[idx] = { ...scenesCopy[idx], voiceover: vo };
+        updateMessage(threadId, msgId, (msg) =>
+          msg.skit
+            ? {
+                ...msg,
+                skit: {
+                  ...msg.skit,
+                  scenes: msg.skit.scenes.map((item) =>
+                    item.id === sc.id ? { ...item, voiceover: vo } : item
+                  ),
+                },
+              }
+            : msg
+        );
+      })
+    );
+
+    // 3. Build playable .webm video via Canvas + MediaRecorder
+    updateMessage(threadId, msgId, (msg) => ({
+      ...msg,
+      autoVideo: {
+        phase: 'building_video',
+        label: 'Building .webm...',
+        progress: 65,
+        usedBrowserVoiceFallback: anyVoiceFallback,
+      },
+    }));
+
+    try {
+      const updatedSkit: SkitData = { ...initialSkit, scenes: scenesCopy };
+      const result = await exportSkitWebm(updatedSkit, 'yellow_pop', (pct, status) => {
+        updateMessage(threadId, msgId, (msg) => ({
+          ...msg,
+          autoVideo: {
+            phase: 'building_video',
+            label: status || 'Building .webm...',
+            progress: Math.min(99, 65 + Math.round((pct / 100) * 34)),
+            usedBrowserVoiceFallback: anyVoiceFallback,
+          },
+        }));
+      });
+      objectUrlsRef.current.push(result.url);
+
+      updateMessage(threadId, msgId, (msg) => ({
+        ...msg,
+        autoVideo: {
+          phase: 'done',
+          label: 'Video ready',
+          progress: 100,
+          videoUrl: result.url,
+          videoFilename: result.filename,
+          videoMimeType: result.mimeType,
+          usedBrowserVoiceFallback: anyVoiceFallback,
+        },
+      }));
+    } catch (err) {
+      updateMessage(threadId, msgId, (msg) => ({
+        ...msg,
+        autoVideo: {
+          phase: 'error',
+          label: 'Render failed',
+          progress: 0,
+          usedBrowserVoiceFallback: anyVoiceFallback,
+          error:
+            err instanceof Error
+              ? err.message
+              : 'Could not auto-render .webm in this browser. Scene visuals are ready below.',
+        },
+      }));
+    }
+  };
+
+  const runAutoRenderCardVideo = async (
+    threadId: string,
+    msgId: string,
+    initialCard: PromptCardData
+  ) => {
+    updateMessage(threadId, msgId, (msg) => ({
+      ...msg,
+      autoVideo: {
+        phase: 'rendering_scenes',
+        label: 'Rendering scene visual...',
+        progress: 18,
+      },
+    }));
+
+    let workingCard: PromptCardData = { ...initialCard };
+
+    // 1. Render visual PNG
+    if (!workingCard.media?.url) {
+      try {
+        const asset = await renderSceneVisualAsset({
+          title: workingCard.title,
+          caption: workingCard.displayCaption || workingCard.dialogue,
+          safePrompt: workingCard.safeImagePrompt || workingCard.safeVideoPrompt,
+          aspectRatio: workingCard.aspectRatio,
+        });
+        if (asset.media.url) objectUrlsRef.current.push(asset.media.url);
+        workingCard = {
+          ...workingCard,
+          media: asset.media,
+          generatedCode: asset.code,
+          codeFormat: asset.format,
+        };
+        updateMessage(threadId, msgId, (msg) =>
+          msg.promptCard
+            ? {
+                ...msg,
+                promptCard: {
+                  ...msg.promptCard,
+                  media: asset.media,
+                  generatedCode: asset.code,
+                  codeFormat: asset.format,
+                  codeRendering: false,
+                  codeError: undefined,
+                },
+              }
+            : msg
+        );
+      } catch {
+        // Non-fatal: exporter falls back to studio backdrop
+      }
+    }
+
+    // 2. Generate voiceover safely (non-blocking fallback)
+    updateMessage(threadId, msgId, (msg) => ({
+      ...msg,
+      autoVideo: {
+        phase: 'voicing',
+        label: 'Voicing...',
+        progress: 48,
+      },
+    }));
+
+    let usedVoiceFallback = false;
+    const spoken = workingCard.dialogue || workingCard.displayCaption || workingCard.title;
+    if (!workingCard.voiceover?.url && spoken.trim()) {
+      const vo = await generateSceneVoiceoverSafe({
+        dialogue: spoken,
+        speakerName: workingCard.speakerName || 'Host',
+        voicePreset: workingCard.voicePreset,
+      });
+      if (vo) {
+        if (vo.url) objectUrlsRef.current.push(vo.url);
+        workingCard = { ...workingCard, voiceover: vo };
+        updateMessage(threadId, msgId, (msg) =>
+          msg.promptCard
+            ? { ...msg, promptCard: { ...msg.promptCard, voiceover: vo } }
+            : msg
+        );
+      } else {
+        usedVoiceFallback = true;
+      }
+    }
+
+    // 3. Build playable .webm video clip
+    updateMessage(threadId, msgId, (msg) => ({
+      ...msg,
+      autoVideo: {
+        phase: 'building_video',
+        label: 'Building .webm...',
+        progress: 68,
+        usedBrowserVoiceFallback: usedVoiceFallback,
+      },
+    }));
+
+    try {
+      const singleSkit = buildSkitFromPromptCard(workingCard);
+      const result = await exportSkitWebm(singleSkit, 'yellow_pop', (pct, status) => {
+        updateMessage(threadId, msgId, (msg) => ({
+          ...msg,
+          autoVideo: {
+            phase: 'building_video',
+            label: status || 'Building .webm...',
+            progress: Math.min(99, 68 + Math.round((pct / 100) * 31)),
+            usedBrowserVoiceFallback: usedVoiceFallback,
+          },
+        }));
+      });
+      objectUrlsRef.current.push(result.url);
+
+      updateMessage(threadId, msgId, (msg) => ({
+        ...msg,
+        autoVideo: {
+          phase: 'done',
+          label: 'Video ready',
+          progress: 100,
+          videoUrl: result.url,
+          videoFilename: result.filename,
+          videoMimeType: result.mimeType,
+          usedBrowserVoiceFallback: usedVoiceFallback,
+        },
+      }));
+    } catch (err) {
+      updateMessage(threadId, msgId, (msg) => ({
+        ...msg,
+        autoVideo: {
+          phase: 'error',
+          label: 'Render failed',
+          progress: 0,
+          usedBrowserVoiceFallback: usedVoiceFallback,
+          error:
+            err instanceof Error
+              ? err.message
+              : 'Could not auto-render .webm in this browser. Your rendered scene card is ready below.',
+        },
+      }));
+    }
+  };
+
   const appendAssistantMessage = (
     threadId: string,
     data: ChatApiResponse,
     chosenNiche: string,
-    chosenAspectRatio: AspectRatio = aspectRatio
+    chosenAspectRatio: AspectRatio = aspectRatio,
+    sourcePromptText = ''
   ) => {
     const msgId = `msg-a-${Date.now()}`;
     const assistantMsg: ChatMessage = {
@@ -561,9 +896,22 @@ export default function App() {
       )
     );
 
-    // Automatically render via Code Canvas Fallback when a Scene Media Card has no AI image
-    if (data.promptCard && !data.promptCard.media?.url) {
-      void handleRenderCodeFallback(threadId, msgId, data.promptCard);
+    const lowerPrompt = sourcePromptText.trim().toLowerCase();
+    const wantsAutoVideo =
+      Boolean(data.skit) ||
+      data.mode === 'video' ||
+      lowerPrompt.startsWith('/video') ||
+      lowerPrompt.startsWith('/skit') ||
+      /\b(video|reel|clip|skit|animate|scene video)\b/.test(lowerPrompt);
+
+    if (data.skit) {
+      void runAutoRenderSkitVideo(threadId, msgId, data.skit);
+    } else if (data.promptCard) {
+      if (wantsAutoVideo) {
+        void runAutoRenderCardVideo(threadId, msgId, data.promptCard);
+      } else if (!data.promptCard.media?.url) {
+        void handleRenderCodeFallback(threadId, msgId, data.promptCard);
+      }
     }
 
     // Automatically read reply aloud if user opted into Auto-Read
@@ -686,7 +1034,7 @@ export default function App() {
         trendCacheRef.current.set(cacheKey, { timestamp: Date.now(), data });
       }
 
-      appendAssistantMessage(threadId, data, chosenNiche, chosenAspectRatio);
+      appendAssistantMessage(threadId, data, chosenNiche, chosenAspectRatio, textToSend);
     } catch (err) {
       // Ignore user-initiated aborts (Cancel or Use Offline Ideas)
       if (
@@ -1156,7 +1504,68 @@ export default function App() {
     });
   };
 
+  const handleSelectSlashCommand = (cmdId: SlashAutocompleteId) => {
+    const item = AUTOCOMPLETE_SLASH_COMMANDS.find((c) => c.command === cmdId);
+    if (!item) return;
+
+    if (item.action === 'code_modal') {
+      setInput('');
+      setSlashDismissed(false);
+      setSlashTrimOpen(false);
+      setRawCodeModal({
+        isOpen: true,
+        targetMessageId: undefined,
+        initialCode: undefined,
+        initialTitle: 'Custom Code Scene',
+        initialCaption: '',
+        initialAspectRatio: aspectRatio,
+      });
+      return;
+    }
+
+    if (item.action === 'trim_panel') {
+      setSlashTrimOpen(true);
+      setSlashDismissed(false);
+      textareaRef.current?.focus();
+      return;
+    }
+
+    setInput(item.template || `${item.command} `);
+    setSlashDismissed(false);
+    setSlashTrimOpen(false);
+    setSlashActiveIdx(0);
+    textareaRef.current?.focus();
+  };
+
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (slashMenuOpen && filteredSlashCommands.length > 0 && !slashTrimOpen) {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        setSlashActiveIdx((prev) => (prev + 1) % filteredSlashCommands.length);
+        return;
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        setSlashActiveIdx(
+          (prev) => (prev - 1 + filteredSlashCommands.length) % filteredSlashCommands.length
+        );
+        return;
+      }
+      if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
+        e.preventDefault();
+        const picked =
+          filteredSlashCommands[Math.min(slashActiveIdx, filteredSlashCommands.length - 1)];
+        if (picked) handleSelectSlashCommand(picked.command);
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setSlashDismissed(true);
+        setSlashTrimOpen(false);
+        return;
+      }
+    }
+
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
       if (!isSending) void sendMessage();
@@ -1166,6 +1575,8 @@ export default function App() {
   const applySlashCommand = (template: string) => {
     setInput(template);
     setAttachMenuOpen(false);
+    setSlashDismissed(false);
+    setSlashTrimOpen(false);
     textareaRef.current?.focus();
   };
 
@@ -1533,8 +1944,106 @@ export default function App() {
               </div>
             )}
 
-            {/* Single compact pill: [ + ] [ Short placeholder input ] [ Send ] */}
-            <div className="relative flex items-center gap-1.5 rounded-3xl border border-[#263649] bg-[#101720] px-2 py-1.5 transition-colors focus-within:border-emerald-500/80 sm:gap-2">
+            {/* Single compact pill: [ + ] [ Short placeholder input ] [ Mic ] [ Send ] */}
+            <div
+              ref={composerPillRef}
+              className="relative flex items-center gap-1.5 rounded-3xl border border-[#263649] bg-[#101720] px-2 py-1.5 transition-colors focus-within:border-emerald-500/80 sm:gap-2"
+            >
+              {/* Slash Command Autocomplete Popover Above Composer */}
+              {slashMenuOpen && (
+                <div
+                  ref={slashPopoverRef}
+                  role="listbox"
+                  aria-label="Slash commands"
+                  className="absolute right-0 bottom-14 left-0 z-40 overflow-hidden rounded-2xl border border-[#2A3B50] bg-[#0D141D] p-2 shadow-2xl"
+                >
+                  {slashTrimOpen ? (
+                    <div className="space-y-2.5 p-1">
+                      <div className="flex items-center justify-between">
+                        <span className="text-[11px] font-semibold text-emerald-300">
+                          /trim — Aspect Ratio & Niche
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSlashTrimOpen(false);
+                            setInput('');
+                            textareaRef.current?.focus();
+                          }}
+                          className="rounded-md px-2 py-0.5 text-[10px] font-medium text-slate-400 hover:bg-[#172331] hover:text-white"
+                        >
+                          Done
+                        </button>
+                      </div>
+                      <div className="grid grid-cols-3 gap-1.5">
+                        {ASPECT_RATIO_OPTIONS.map((ratio) => (
+                          <button
+                            key={ratio}
+                            type="button"
+                            onClick={() => setAspectRatio(ratio)}
+                            className={`rounded-lg border py-1.5 font-mono text-xs font-semibold transition-colors ${
+                              aspectRatio === ratio
+                                ? 'border-emerald-500 bg-emerald-500 text-slate-950'
+                                : 'border-[#243447] bg-[#101720] text-slate-300 hover:border-emerald-500/50'
+                            }`}
+                          >
+                            {ratio}
+                          </button>
+                        ))}
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {NICHE_OPTIONS.map((opt) => (
+                          <button
+                            key={opt}
+                            type="button"
+                            onClick={() => setNiche(opt)}
+                            className={`rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                              niche === opt
+                                ? 'border-amber-400 bg-amber-500/20 text-amber-200'
+                                : 'border-[#243447] bg-[#101720] text-slate-300 hover:border-emerald-500/50'
+                            }`}
+                          >
+                            {opt}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="space-y-0.5">
+                      {filteredSlashCommands.map((cmd, idx) => {
+                        const isActive = idx === Math.min(slashActiveIdx, filteredSlashCommands.length - 1);
+                        return (
+                          <button
+                            key={cmd.command}
+                            type="button"
+                            role="option"
+                            aria-selected={isActive}
+                            onMouseEnter={() => setSlashActiveIdx(idx)}
+                            onClick={() => handleSelectSlashCommand(cmd.command)}
+                            className={`flex w-full items-center justify-between gap-3 rounded-xl px-3 py-2 text-left transition-colors ${
+                              isActive
+                                ? 'bg-emerald-500/15 text-white'
+                                : 'text-slate-200 hover:bg-[#172331]'
+                            }`}
+                          >
+                            <div className="flex min-w-0 items-center gap-2.5">
+                              <span className="shrink-0 font-mono text-xs font-semibold text-emerald-400">
+                                {cmd.command}
+                              </span>
+                              <span className="truncate text-xs text-slate-300">
+                                {cmd.description}
+                              </span>
+                            </div>
+                            <span className="hidden shrink-0 text-[10px] font-medium text-slate-500 sm:inline">
+                              {cmd.label}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
               {/* Hidden file pickers */}
               <input
                 ref={imageInputRef}
@@ -1736,7 +2245,15 @@ export default function App() {
                 ref={textareaRef}
                 rows={1}
                 value={input}
-                onChange={(e) => setInput(e.target.value)}
+                onChange={(e) => {
+                  const nextVal = e.target.value;
+                  setInput(nextVal);
+                  setSlashDismissed(false);
+                  setSlashActiveIdx(0);
+                  if (!nextVal.startsWith('/')) {
+                    setSlashTrimOpen(false);
+                  }
+                }}
                 onKeyDown={handleKeyDown}
                 placeholder="Ask anything or /trend..."
                 className={`min-h-[36px] min-w-0 flex-1 resize-none bg-transparent px-1.5 py-2 text-sm text-slate-100 placeholder:truncate placeholder:whitespace-nowrap placeholder:text-slate-500 focus:outline-none ${
